@@ -6,18 +6,18 @@
   xmlns:uap="http://schemas.microsoft.com/appx/manifest/uap/windows10"
   xmlns:uap10="http://schemas.microsoft.com/appx/manifest/uap/windows10/10"
   xmlns:rescap="http://schemas.microsoft.com/appx/manifest/foundation/windows10/restrictedcapabilities"
-  xmlns:systemai="http://schemas.microsoft.com/appx/manifest/systemai/windows10"
-  IgnorableNamespaces="uap uap10 rescap systemai">
+  xmlns:uap5="http://schemas.microsoft.com/appx/manifest/uap/windows10/5"
+  IgnorableNamespaces="uap uap5 uap10 rescap">
 
   <Identity
     Name="6CA725C1-33CD-47A4-8B82-83753F2478B2"
     Publisher="CN=WxToastNotifier"
-    Version="2.2.7.0" />
+    Version="2.5.0.0" />
 
   <mp:PhoneIdentity PhoneProductId="6CA725C1-33CD-47A4-8B82-83753F2478B2" PhonePublisherId="00000000-0000-0000-0000-000000000000"/>
 
   <Properties>
-    <DisplayName>WxToastNotifier</DisplayName>
+    <DisplayName>微信消息</DisplayName>
     <PublisherDisplayName>WxToastNotifier</PublisherDisplayName>
     <Logo>Assets\StoreLogo.png</Logo>
     <uap10:PackageIntegrity>
@@ -36,10 +36,10 @@
 
   <Applications>
     <Application Id="App"
-      Executable="$targetnametoken$.exe"
-      EntryPoint="$targetentrypoint$">
+      Executable="WxToastNotifier.exe"
+      EntryPoint="Windows.FullTrustApplication">
       <uap:VisualElements
-        DisplayName="WxToastNotifier"
+        DisplayName="微信消息"
         Description="WxToastNotifier"
         BackgroundColor="transparent"
         Square150x150Logo="Assets\Square150x150Logo.png"
@@ -47,11 +47,20 @@
         <uap:DefaultTile Wide310x150Logo="Assets\Wide310x150Logo.png" />
         <uap:SplashScreen Image="Assets\SplashScreen.png" />
       </uap:VisualElements>
+      <Extensions>
+        <uap:Extension Category="windows.protocol">
+          <uap:Protocol Name="wx-notifier-wechat">
+            <uap:DisplayName>打开微信</uap:DisplayName>
+          </uap:Protocol>
+        </uap:Extension>
+        <uap5:Extension Category="windows.startupTask" Executable="WxToastNotifier.exe" EntryPoint="Windows.FullTrustApplication">
+          <uap5:StartupTask TaskId="WxToastStartup" Enabled="false" DisplayName="微信消息" />
+        </uap5:Extension>
+      </Extensions>
     </Application>
   </Applications>
 
   <Capabilities>
     <rescap:Capability Name="runFullTrust" />
-    <systemai:Capability Name="systemAIModels"/>
   </Capabilities>
 </Package>

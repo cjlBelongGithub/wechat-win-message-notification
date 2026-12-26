@@ -1,6 +1,7 @@
 using Microsoft.Data.Sqlite;
 using WxToastNotifier.Models;
 using WxToastNotifier.Security;
+using WxToastNotifier.Services;
 
 namespace WxToastNotifier.Data;
 
@@ -13,18 +14,6 @@ public sealed class WeChatDatabase
     public const string SessionDb = @"session\session.db";
     public const string ContactDb = @"contact\contact.db";
 
-    /// <summary>contact 表中已确认的消息免打扰标记列（0=正常，1=免打扰）。</summary>
-    public const string MuteColumnName = "chat_room_notify";
-
-    /// <summary>消息库（含各会话的 Msg_&lt;md5&gt; 表）。</summary>
-    public const string MessageDb = @"message\message_0.db";
-
-    /// <summary>单聊消息免打扰位：contact.flag 的第 9 位（0x200）置位表示免打扰。群聊免打扰走 chat_room_notify 列。</summary>
-    public const long MuteFlagBit = 0x200;
-
-    /// <summary>真实发送者 id → Name2Id.rowid 的映射已解析成功（等于自己的 rowid）。</summary>
-    public long? SelfSenderId { get; private set; }
-
     private readonly string _dbStorage;
     private readonly KeySet _keys;
 
@@ -35,6 +24,7 @@ public sealed class WeChatDatabase
 
     /// <summary>解密缓存：relDb → (db/wal 大小与时间戳)，用于跳过未变化的库、避免每轮重复解密。</summary>
     private readonly Dictionary<string, (long DbSize, long WalSize, DateTime DbMtime, DateTime WalMtime)> _decryptCache = new(StringComparer.Ordinal);
+    private readonly object _decryptLock = new();
 
     public WeChatDatabase(string dbStorage, KeySet keys, AppConfig config)
     {
@@ -51,14 +41,16 @@ public sealed class WeChatDatabase
     /// <summary>联系人表列名。</summary>
     public IReadOnlyList<string> ContactColumns { get; private set; } = Array.Empty<string>();
 
-    /// <summary>免打扰标记列（默认 contact.chat_room_notify，可用 config.MuteColumn 覆盖）。</summary>
-    public string MuteColumn { get; private set; } = MuteColumnName;
-
     /// <summary>会话表建表 SQL（用于人工核对免打扰字段）。</summary>
     public string? SessionTableSql { get; private set; }
 
     /// <summary>把某个加密 db 解密到临时文件（含 WAL 补齐），返回临时路径。</summary>
     public string DecryptToTemp(string relDb)
+    {
+        lock (_decryptLock) return DecryptToTempLocked(relDb);
+    }
+
+    private string DecryptToTempLocked(string relDb)
     {
         var key = _keys.For(relDb)
             ?? throw new InvalidOperationException($"缺少数据库密钥：{relDb}（请先提取密钥或配置 passphrase）");
@@ -109,8 +101,6 @@ public sealed class WeChatDatabase
         {
             ContactColumns = Array.Empty<string>();
         }
-
-        MuteColumn = DetectMuteColumn();
     }
 
     /// <summary>读取所有有消息的会话（含免打扰标记）。</summary>
@@ -142,29 +132,38 @@ public sealed class WeChatDatabase
         return result;
     }
 
-    /// <summary>读取会话免打扰标记（username → 是否免打扰），来自 contact 表。</summary>
+    /// <summary>读取每个会话是否免打扰（单聊、群聊规则见 MessageRules.IsMuted）。</summary>
     public Dictionary<string, bool> ReadMuteFlags()
     {
         var result = new Dictionary<string, bool>(StringComparer.Ordinal);
-        var muteCol = MuteColumn;
         try
         {
-            var path = DecryptToTemp(ContactDb);
-            using var conn = OpenReadOnly(path);
+            using var conn = OpenReadOnly(DecryptToTemp(ContactDb));
             using var cmd = conn.CreateCommand();
-            cmd.CommandText = $"SELECT username, \"{muteCol}\", flag FROM contact";
+            // 部分微信版本缺少其中一个字段，分别读取可用字段，避免另一类会话也失效。
+            var groupColumn = ContactColumns.Contains("chat_room_notify") ? "chat_room_notify" : "NULL";
+            var flagColumn = ContactColumns.Contains("flag") ? "flag" : "NULL";
+            cmd.CommandText = $"SELECT username, {groupColumn} AS chat_room_notify, {flagColumn} AS flag FROM contact";
             using var r = cmd.ExecuteReader();
             while (r.Read())
             {
                 var name = GetString(r, "username");
                 if (string.IsNullOrEmpty(name)) continue;
-                // 群聊免打扰看 chat_room_notify 列；单聊免打扰看 flag 的第 9 位（0x200）
-                result[name] = IntToBool(GetInt32(r, muteCol)) || (GetInt64(r, "flag") & MuteFlagBit) != 0;
+                var idx = r.GetOrdinal("chat_room_notify");
+                long? notify = r.IsDBNull(idx) ? null : r.GetInt64(idx);
+                if (MessageRules.IsGroup(name))
+                {
+                    if (notify.HasValue) result[name] = notify.Value == 0;
+                }
+                else if (!r.IsDBNull(r.GetOrdinal("flag")))
+                {
+                    result[name] = MessageRules.IsMuted(name, null, GetInt64(r, "flag"));
+                }
             }
         }
         catch (Exception)
         {
-            // contact.db 或免打扰列不可用时，退回推送所有会话
+            // contact.db 暂时不可读时，退回推送所有会话
         }
         return result;
     }
@@ -178,7 +177,9 @@ public sealed class WeChatDatabase
             var path = DecryptToTemp(ContactDb);
             using var conn = OpenReadOnly(path);
             using var cmd = conn.CreateCommand();
-            cmd.CommandText = "SELECT username, nick_name, remark, small_head_url, head_img_md5 FROM contact WHERE username IS NOT NULL";
+            string Column(string name) => ContactColumns.Contains(name) ? name : $"NULL AS {name}";
+            cmd.CommandText = $"SELECT username, {Column("nick_name")}, {Column("remark")}, " +
+                              $"{Column("small_head_url")}, {Column("head_img_md5")}, {Column("big_head_url")} FROM contact WHERE username IS NOT NULL";
             using var r = cmd.ExecuteReader();
             while (r.Read())
             {
@@ -189,7 +190,8 @@ public sealed class WeChatDatabase
                     GetString(r, "nick_name"),
                     GetString(r, "remark"),
                     GetString(r, "small_head_url"),
-                    GetString(r, "head_img_md5"));
+                    GetString(r, "head_img_md5"),
+                    GetString(r, "big_head_url"));
             }
         }
         catch (Exception)
@@ -199,99 +201,118 @@ public sealed class WeChatDatabase
         return result;
     }
 
-    private string DetectMuteColumn()
-    {
-        if (!string.IsNullOrWhiteSpace(_config.MuteColumn))
-            return _config.MuteColumn;
-        return MuteColumnName;
-    }
+    public const string HeadImageDb = @"head_image\head_image.db";
 
     /// <summary>
-    /// 判断给定会话「最新一条消息」是否由自己发出。
-    /// real_sender_id 是 message 库 Name2Id 表的 rowid，先按当前账号 username 解析出自己的 id 再比对。
-    /// 仅在新消息出现时调用，避免每轮轮询都解密消息库。
-    /// 返回值不含某会话时表示无法判定（如消息表不存在），调用方需自行兜底。
+    /// 解析当前账号的内部 username。目录名通常是「username_后缀」，但设置过微信号的老账号，
+    /// 目录名用的可能是微信号(alias)，所以 username 和 alias 两列都要匹配。
     /// </summary>
-    public Dictionary<string, bool> ReadSelfSenderLatest(IReadOnlyList<SessionRecord> sessions)
+    public string? ResolveSelfUsername()
     {
-        var result = new Dictionary<string, bool>(StringComparer.Ordinal);
-        if (sessions.Count == 0) return result;
-
-        string path;
-        try { path = DecryptToTemp(MessageDb); }
-        catch (Exception) { return result; }
-
-        using var conn = OpenReadOnly(path);
-        EnsureSelfSenderId(conn);
-        if (SelfSenderId == null) return result;
-
-        foreach (var s in sessions)
-        {
-            if (string.IsNullOrEmpty(s.Username)) continue;
-            try
-            {
-                var table = $"Msg_{Md5Hex(s.Username)}";
-                long? sender = null;
-
-                // 优先按会话记录的 last_msg_locald_id 精确定位最后一条消息
-                if (s.LastMsgLocalId > 0)
-                {
-                    using var cmd = conn.CreateCommand();
-                    cmd.CommandText = $"SELECT real_sender_id FROM \"{table}\" WHERE local_id = @id LIMIT 1";
-                    cmd.Parameters.AddWithValue("@id", s.LastMsgLocalId);
-                    var v = cmd.ExecuteScalar();
-                    if (v != null) sender = Convert.ToInt64(v);
-                }
-
-                // 兜底：取表内最新一行
-                if (sender == null)
-                {
-                    using var cmd = conn.CreateCommand();
-                    cmd.CommandText = $"SELECT real_sender_id FROM \"{table}\" ORDER BY rowid DESC LIMIT 1";
-                    var v = cmd.ExecuteScalar();
-                    if (v != null) sender = Convert.ToInt64(v);
-                }
-
-                if (sender != null)
-                    result[s.Username] = sender.Value == SelfSenderId.Value;
-            }
-            catch (Exception)
-            {
-                // 表不存在或结构异常时不做判定，交由调用方按 unread 兜底
-            }
-        }
-        return result;
-    }
-
-    /// <summary>从 message 库 Name2Id 表解析当前账号的 real_sender_id（rowid）。解析失败保持 null。</summary>
-    private void EnsureSelfSenderId(SqliteConnection conn)
-    {
-        if (SelfSenderId != null) return;
-
-        var selfName = SelfUsernameFromDir();
-        if (string.IsNullOrEmpty(selfName)) return;
-
+        if (_selfUsername != null) return _selfUsername;
         try
         {
-            using var cmd = conn.CreateCommand();
-            cmd.CommandText = "SELECT rowid FROM Name2Id WHERE user_name = @u LIMIT 1";
-            cmd.Parameters.AddWithValue("@u", selfName);
-            var v = cmd.ExecuteScalar();
-            if (v != null) SelfSenderId = Convert.ToInt64(v);
+            using var conn = OpenReadOnly(DecryptToTemp(ContactDb));
+            foreach (var candidate in MessageRules.SelfCandidates(AccountDirName()))
+            {
+                using var cmd = conn.CreateCommand();
+                var aliasCheck = ContactColumns.Contains("alias") ? " OR alias = @u" : "";
+                cmd.CommandText = $"SELECT username FROM contact WHERE username = @u{aliasCheck} " +
+                                  "ORDER BY (username = @u) DESC LIMIT 1";
+                cmd.Parameters.AddWithValue("@u", candidate);
+                if (cmd.ExecuteScalar() is string name && name.Length > 0)
+                    return _selfUsername = name;
+            }
         }
         catch (Exception)
         {
-            // Name2Id 不可用时放弃 self 判定
+            // contact.db 暂时不可读，下次再试
         }
+        return null;
     }
 
-    /// <summary>db_storage 所在目录名形如 wxid_xxx_后缀，去掉最后一个下划线后缀即为 contact/Name2Id 中的 username。</summary>
-    private string? SelfUsernameFromDir()
+    private string? _selfUsername;
+
+    private string AccountDirName() =>
+        Path.GetFileName(Path.GetDirectoryName(_dbStorage.TrimEnd('\\', '/'))) ?? "";
+
+    /// <summary>消息库按大小分片：message_0.db、message_1.db…，新消息在最新的分片里。</summary>
+    private IEnumerable<string> MessageShards()
     {
-        var dirName = Path.GetFileName(Path.GetDirectoryName(_dbStorage.TrimEnd('\\', '/')));
-        if (string.IsNullOrEmpty(dirName)) return null;
-        var lastUnderscore = dirName.LastIndexOf('_');
-        return lastUnderscore > 0 ? dirName[..lastUnderscore] : dirName;
+        var dir = Path.Combine(_dbStorage, "message");
+        if (!Directory.Exists(dir)) return Array.Empty<string>();
+        return Directory.EnumerateFiles(dir, "message_*.db")
+            .Where(f => MessageRules.IsMessageShard(Path.GetFileName(f)))
+            .OrderByDescending(f => File.Exists(f + "-wal")
+                ? File.GetLastWriteTimeUtc(f + "-wal")
+                : File.GetLastWriteTimeUtc(f))
+            .Select(f => Path.Combine("message", Path.GetFileName(f)))
+            .ToList();
+    }
+
+    /// <summary>出现了还没有密钥的新消息分片（需要重新提取密钥）。</summary>
+    public bool HasUnkeyedMessageDb() => MessageShards().Any(rel => _keys.For(rel) == null);
+
+    /// <summary>
+    /// 在消息库里查这条会话最新消息是否自己发出。返回 null 表示消息还没落盘或无法判定。
+    /// 必须同时匹配 create_time，否则消息库比会话库写得慢时会读到上一条（别人的）消息。
+    /// real_sender_id 是各分片自己的 Name2Id.rowid，不能跨分片复用。
+    /// </summary>
+    public bool? IsSentBySelf(SessionRecord s, string selfUsername)
+    {
+        var table = $"Msg_{Md5Hex(s.Username)}";
+        foreach (var rel in MessageShards())
+        {
+            try
+            {
+                using var conn = OpenReadOnly(DecryptToTemp(rel));
+                using var schema = conn.CreateCommand();
+                schema.CommandText = $"PRAGMA table_info(\"{table}\")";
+                var columns = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+                using (var rows = schema.ExecuteReader())
+                    while (rows.Read()) columns.Add(rows.GetString(1));
+                if (!columns.Contains("local_id") || !columns.Contains("create_time")) continue;
+                using var cmd = conn.CreateCommand();
+                var direction = columns.Contains("is_send") ? "m.is_send" : "NULL";
+                using var hasNameMap = conn.CreateCommand();
+                hasNameMap.CommandText = "SELECT 1 FROM sqlite_master WHERE type='table' AND name='Name2Id' COLLATE NOCASE";
+                var sender = columns.Contains("real_sender_id") && hasNameMap.ExecuteScalar() != null
+                    ? "(SELECT user_name FROM Name2Id WHERE rowid = m.real_sender_id)" : "NULL";
+                cmd.CommandText = $"SELECT {direction}, {sender} FROM \"{table}\" m " +
+                    "WHERE m.create_time = @ts AND (@id <= 0 OR m.local_id = @id) ORDER BY m.local_id DESC LIMIT 1";
+                cmd.Parameters.AddWithValue("@ts", s.LastTimestamp);
+                cmd.Parameters.AddWithValue("@id", s.LastMsgLocalId);
+                using var row = cmd.ExecuteReader();
+                if (!row.Read()) continue;
+                if (!row.IsDBNull(0) && row.GetInt64(0) is 0 or 1) return row.GetInt64(0) == 1;
+                if (!row.IsDBNull(1) && row.GetString(1) is { Length: > 0 } senderName)
+                    return senderName == selfUsername;
+            }
+            catch (Exception)
+            {
+                // 该分片没有这个会话的表、缺密钥或正在写入：看下一个
+            }
+        }
+        return null;
+    }
+
+    /// <summary>从微信本地头像库读取头像原图（好友、群聊都在里面），读不到返回 null。</summary>
+    public byte[]? ReadHeadImage(string username)
+    {
+        using var conn = OpenReadOnly(DecryptToTemp(HeadImageDb));
+        using var schema = conn.CreateCommand();
+        schema.CommandText = "PRAGMA table_info(head_image)";
+        var columns = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        using (var rows = schema.ExecuteReader())
+            while (rows.Read()) columns.Add(rows.GetString(1));
+        var userColumn = new[] { "username", "user_name", "usrname" }.FirstOrDefault(columns.Contains);
+        var imageColumn = new[] { "image_buffer", "img_buffer" }.FirstOrDefault(columns.Contains);
+        if (userColumn == null || imageColumn == null)
+            throw new InvalidOperationException("头像数据库表结构不受支持");
+        using var cmd = conn.CreateCommand();
+        cmd.CommandText = $"SELECT {imageColumn} FROM head_image WHERE {userColumn} = @u LIMIT 1";
+        cmd.Parameters.AddWithValue("@u", username);
+        return cmd.ExecuteScalar() as byte[];
     }
 
     /// <summary>
@@ -343,8 +364,6 @@ public sealed class WeChatDatabase
         var hash = System.Security.Cryptography.MD5.HashData(System.Text.Encoding.UTF8.GetBytes(s));
         return Convert.ToHexString(hash).ToLowerInvariant();
     }
-
-    private static bool IntToBool(int v) => v != 0;
 
     private static SqliteConnection OpenReadOnly(string path)
     {

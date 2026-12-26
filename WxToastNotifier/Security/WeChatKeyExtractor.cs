@@ -170,7 +170,6 @@ public static class WeChatKeyExtractor
                             remainingSalts.Remove(saltHex);
                             found++;
                             log?.Invoke($"  [WCDB FOUND] salt={saltHex}");
-                            log?.Invoke($"    enc_key={Convert.ToHexString(cand)}");
                             break;
                         }
                     }

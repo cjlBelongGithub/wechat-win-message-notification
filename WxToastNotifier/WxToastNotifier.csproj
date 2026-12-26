@@ -1,20 +1,30 @@
 <Project Sdk="Microsoft.NET.Sdk">
   <PropertyGroup>
     <OutputType>WinExe</OutputType>
-    <TargetFramework>net9.0-windows10.0.26100.0</TargetFramework>
+    <TargetFramework>net11.0-windows10.0.26100.0</TargetFramework>
     <TargetPlatformMinVersion>10.0.17763.0</TargetPlatformMinVersion>
     <RootNamespace>WxToastNotifier</RootNamespace>
+    <AssemblyName>WxToastNotifier</AssemblyName>
     <ApplicationManifest>app.manifest</ApplicationManifest>
     <ApplicationIcon Condition="Exists('Assets\AppIcon.ico')">Assets\AppIcon.ico</ApplicationIcon>
     <Platforms>x86;x64;ARM64</Platforms>
     <RuntimeIdentifier Condition="'$(RuntimeIdentifier)' == ''">win-$([System.Runtime.InteropServices.RuntimeInformation]::ProcessArchitecture.ToString().ToLowerInvariant())</RuntimeIdentifier>
+    <SelfContained>false</SelfContained>
+    <WxSdkBuildToolsPackageVersion>10.0.26100.4948</WxSdkBuildToolsPackageVersion>
+    <!-- MSBuild 的资源索引 DLL 必须匹配构建进程架构。 -->
+    <_MrmHostArch>$([System.Runtime.InteropServices.RuntimeInformation]::ProcessArchitecture.ToString().ToLowerInvariant())</_MrmHostArch>
+    <_WxSdkBuildToolsRoot Condition="'$(PkgMicrosoft_Windows_SDK_BuildTools)' != ''">$(PkgMicrosoft_Windows_SDK_BuildTools)</_WxSdkBuildToolsRoot>
+    <_WxSdkBuildToolsRoot Condition="'$(_WxSdkBuildToolsRoot)' == ''">$(NuGetPackageRoot)\microsoft.windows.sdk.buildtools\$(WxSdkBuildToolsPackageVersion)</_WxSdkBuildToolsRoot>
+    <_MrmHostLibrary>$(_WxSdkBuildToolsRoot)\bin\10.0.26100.0\$(_MrmHostArch)\MrmSupport.dll</_MrmHostLibrary>
+    <MrmSupportLibraryPath Condition="'$(MSBuildRuntimeType)' == 'Core' and Exists('$(_MrmHostLibrary)')">$(_MrmHostLibrary)</MrmSupportLibraryPath>
     <PublishProfile Condition="Exists('Properties\PublishProfiles\win-$(Platform).pubxml')">win-$(Platform).pubxml</PublishProfile>
     <UseWinUI>true</UseWinUI>
     <WinUISDKReferences>false</WinUISDKReferences>
     <EnableMsixTooling>true</EnableMsixTooling>
     <WindowsPackageType>MSIX</WindowsPackageType>
-    <AppxPackageSigningEnabled>true</AppxPackageSigningEnabled>
-    <PackageCertificateThumbprint>F4F7442DC11F2BEAAF0694FDAD1992494FD1876B</PackageCertificateThumbprint>
+    <AppxPackageSigningEnabled Condition="'$(PackageCertificateThumbprint)' != ''">true</AppxPackageSigningEnabled>
+    <AppxPackageSigningEnabled Condition="'$(PackageCertificateThumbprint)' == ''">false</AppxPackageSigningEnabled>
+    <DefaultItemExcludes>$(DefaultItemExcludes);AppPackages\**</DefaultItemExcludes>
     <ImplicitUsings>enable</ImplicitUsings>
     <Nullable>enable</Nullable>
   </PropertyGroup>
@@ -35,6 +45,22 @@
     <Manifest Include="$(ApplicationManifest)" />
   </ItemGroup>
 
+  <!-- 安装脚本可为本次构建生成独立版本的清单，保留源清单。 -->
+  <PropertyGroup Condition="'$(WxPackageVersion)' != ''">
+    <_WxGeneratedManifest>$(MSBuildProjectDirectory)\obj\generated-manifests\$(Configuration)\$(Platform)\Package.appxmanifest</_WxGeneratedManifest>
+  </PropertyGroup>
+  <ItemGroup Condition="'$(WxPackageVersion)' != ''">
+    <AppxManifest Include="$(_WxGeneratedManifest)" />
+  </ItemGroup>
+  <Target Name="GenerateWxVersionedManifest" BeforeTargets="PrepareForBuild"
+          Condition="'$(WxPackageVersion)' != ''">
+    <MakeDir Directories="$([System.IO.Path]::GetDirectoryName('$(_WxGeneratedManifest)'))" />
+    <Copy SourceFiles="$(MSBuildProjectDirectory)\Package.appxmanifest" DestinationFiles="$(_WxGeneratedManifest)" />
+    <XmlPoke XmlInputPath="$(_WxGeneratedManifest)"
+             Query="/f:Package/f:Identity/@Version" Value="$(WxPackageVersion)"
+             Namespaces="&lt;Namespace Prefix='f' Uri='http://schemas.microsoft.com/appx/manifest/foundation/windows10' /&gt;" />
+  </Target>
+
   <!--
     Defining the "Msix" ProjectCapability here allows the Single-project MSIX Packaging
     Tools extension to be activated for this project even if the Windows App SDK Nuget
@@ -53,9 +79,8 @@
     <PropertyGroup> above to opt out.
   -->
   <ItemGroup>
-    <PackageReference Include="Microsoft.Windows.SDK.BuildTools" Version="*" />
-    <PackageReference Include="Microsoft.WindowsAppSDK" Version="*" />
-    <PackageReference Include="Microsoft.Windows.SDK.BuildTools.WinApp" Version="*" />
+    <PackageReference Include="Microsoft.Windows.SDK.BuildTools" Version="$(WxSdkBuildToolsPackageVersion)" GeneratePathProperty="true" />
+    <PackageReference Include="Microsoft.WindowsAppSDK" Version="1.8.251106002" />
     <PackageReference Include="Microsoft.Data.Sqlite" Version="9.0.21" />
   </ItemGroup>
 
@@ -70,8 +95,7 @@
 
   <!-- Publish Properties -->
   <PropertyGroup>
-    <PublishReadyToRun Condition="'$(Configuration)' == 'Debug'">False</PublishReadyToRun>
-    <PublishReadyToRun Condition="'$(Configuration)' != 'Debug'">True</PublishReadyToRun>
+    <PublishReadyToRun>False</PublishReadyToRun>
     <PublishTrimmed>False</PublishTrimmed>
   </PropertyGroup>
 </Project>

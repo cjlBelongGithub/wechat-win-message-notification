@@ -1,15 +1,7 @@
-﻿using Windows.ApplicationModel;
 using Windows.ApplicationModel.Activation;
-using Windows.Foundation;
-using Windows.Foundation.Collections;
 using Microsoft.UI.Xaml;
-using Microsoft.UI.Xaml.Controls;
-using Microsoft.UI.Xaml.Controls.Primitives;
-using Microsoft.UI.Xaml.Data;
-using Microsoft.UI.Xaml.Input;
-using Microsoft.UI.Xaml.Media;
-using Microsoft.UI.Xaml.Navigation;
-using Microsoft.UI.Xaml.Shapes;
+using Microsoft.Windows.AppLifecycle;
+using WxToastNotifier.Services;
 
 // To learn more about WinUI, the WinUI project structure,
 // and more about our project templates, see: http://aka.ms/winui-project-info.
@@ -38,22 +30,51 @@ public partial class App : Application
     /// <param name="args">Details about the launch request and process.</param>
     protected override async void OnLaunched(Microsoft.UI.Xaml.LaunchActivatedEventArgs args)
     {
+        var activation = AppInstance.GetCurrent().GetActivatedEventArgs();
         // 单实例：再次启动时激活已有实例并退出本进程，避免双进程重复推送
-        var keyInstance = Microsoft.Windows.AppLifecycle.AppInstance.FindOrRegisterForKey("Main");
+        var keyInstance = AppInstance.FindOrRegisterForKey("Main");
         if (!keyInstance.IsCurrent)
         {
-            var activatedArgs = Microsoft.Windows.AppLifecycle.AppInstance.GetCurrent().GetActivatedEventArgs();
-            await keyInstance.RedirectActivationToAsync(activatedArgs);
-            System.Diagnostics.Process.GetCurrentProcess().Kill();
+            await keyInstance.RedirectActivationToAsync(activation);
+            Environment.Exit(0);
             return;
         }
 
-        keyInstance.Activated += (_, _) =>
+        keyInstance.Activated += (_, activated) =>
         {
+            if (HandleSilentActivation(activated)) return;
             _window?.DispatcherQueue.TryEnqueue(() => _window.Restore());
         };
 
         _window = new MainWindow();
-        _window.Activate();
+        // 开机启动和通知点击均不显示助手窗口。
+        if (!HandleSilentActivation(activation)) _window.Activate();
+    }
+
+    private static bool HandleSilentActivation(AppActivationArguments activation)
+    {
+        if (activation.Kind == ExtendedActivationKind.StartupTask) return true;
+        if (activation.Kind != ExtendedActivationKind.Protocol) return false;
+        if (activation.Data is IProtocolActivatedEventArgs protocol &&
+            string.Equals(protocol.Uri.Scheme, "wx-notifier-wechat", StringComparison.OrdinalIgnoreCase) &&
+            string.Equals(protocol.Uri.Host, "open", StringComparison.OrdinalIgnoreCase))
+        {
+            try
+            {
+                if (!WeChatProcessService.ActivateOrLaunch()) LogActivationFailure("未找到或无法启动微信");
+            }
+            catch (Exception ex) { LogActivationFailure(ex.Message); }
+        }
+        return true;
+    }
+
+    private static void LogActivationFailure(string message)
+    {
+        try
+        {
+            var path = Path.Combine(Path.GetTempPath(), "WxToastNotifier.log");
+            File.AppendAllText(path, $"[{DateTime.Now:HH:mm:ss}] 打开微信失败：{message}{Environment.NewLine}");
+        }
+        catch { }
     }
 }

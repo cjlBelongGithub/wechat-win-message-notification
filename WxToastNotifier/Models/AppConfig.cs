@@ -3,10 +3,15 @@ using System.Text.Json.Serialization;
 
 namespace WxToastNotifier.Models;
 
+/// <summary>顺序与界面下拉框一致。</summary>
+public enum NotifyMode { FollowWeChat, All, None }
+
 /// <summary>应用配置，保存在可执行文件旁的 config.json。</summary>
 public sealed class AppConfig
 {
-    /// <summary>微信 db_storage 目录（形如 …\xwechat_files\&lt;wxid&gt;\db_storage）。</summary>
+    public bool OverviewEnabled { get; set; } = false;
+    public bool StackedBannersEnabled { get; set; } = false;
+    /// <summary>微信 db_storage 目录；留空 = 自动检测当前登录账号（推荐）。</summary>
     public string DbStorage { get; set; } = "";
 
     /// <summary>微信 4.1+ passphrase，64 位 hex 或 32 字节原文；与 KeysFile 二选一。</summary>
@@ -15,11 +20,17 @@ public sealed class AppConfig
     /// <summary>既有 all_keys.json 路径（由 Python 提取工具生成）。</summary>
     public string? KeysFile { get; set; }
 
-    /// <summary>会话轮询间隔（秒）。</summary>
-    public int PollIntervalSeconds { get; set; } = 2;
+    /// <summary>打开应用后自动开始监听；微信未启动时等它启动。</summary>
+    public bool AutoStart { get; set; } = true;
 
-    /// <summary>免打扰标记列名（若自动探测失败可手动覆盖）。</summary>
-    public string? MuteColumn { get; set; }
+    /// <summary>单聊提醒方式。</summary>
+    public NotifyMode DirectMode { get; set; } = NotifyMode.FollowWeChat;
+
+    /// <summary>群聊提醒方式。</summary>
+    public NotifyMode GroupMode { get; set; } = NotifyMode.FollowWeChat;
+
+    /// <summary>首次运行时是否已经默认开启过开机自启（之后尊重用户的开关）。</summary>
+    public bool BootConfigured { get; set; }
 
     public static string GetDefaultConfigPath() => Path.Combine(
         Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),
@@ -46,20 +57,17 @@ public sealed class AppConfig
     }
 
     /// <summary>
-    /// 自动定位微信 db_storage。多账户（多个 wxid_* 目录）时，选 db 最近写入时间
-    /// 最新的那个（当前登录账户的库会持续写入，历史账户的库时间戳停留在早期）。
+    /// 自动定位微信 db_storage。多账户时选 db 最近写入的那个（当前登录账户）。
     /// </summary>
     public static string TryAutoDetectDbStorage()
     {
-        var docRoot = Path.Combine(
-            Environment.GetFolderPath(Environment.SpecialFolder.MyDocuments),
-            "xwechat_files");
-        if (!Directory.Exists(docRoot)) return "";
+        var roots = CandidateRoots().Where(Directory.Exists).Distinct(StringComparer.OrdinalIgnoreCase).ToList();
+        if (roots.Count == 0) return "";
 
         string? best = null;
         var bestTime = DateTime.MinValue;
 
-        foreach (var wxidDir in Directory.EnumerateDirectories(docRoot))
+        foreach (var wxidDir in roots.SelectMany(Directory.EnumerateDirectories))
         {
             var db = Path.Combine(wxidDir, "db_storage");
             if (!Directory.Exists(db)) continue;
@@ -84,6 +92,26 @@ public sealed class AppConfig
             }
         }
         return best ?? "";
+    }
+
+    /// <summary>默认位置是「文档\xwechat_files」；改过存储位置的，微信会记在 %APPDATA% 的 ini 里。</summary>
+    private static IEnumerable<string> CandidateRoots()
+    {
+        var docs = Environment.GetFolderPath(Environment.SpecialFolder.MyDocuments);
+        yield return Path.Combine(docs, "xwechat_files");
+
+        var iniDir = Path.Combine(
+            Environment.GetFolderPath(Environment.SpecialFolder.ApplicationData),
+            "Tencent", "xwechat", "config");
+        if (!Directory.Exists(iniDir)) yield break;
+
+        foreach (var ini in Directory.EnumerateFiles(iniDir, "*.ini"))
+        {
+            string dir;
+            try { dir = File.ReadAllText(ini).Trim(); }
+            catch (Exception) { continue; }
+            if (Directory.Exists(dir)) yield return Path.Combine(dir, "xwechat_files");
+        }
     }
 }
 

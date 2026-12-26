@@ -1,7 +1,7 @@
 using System.Text;
 using Microsoft.UI.Xaml;
 using Microsoft.UI.Xaml.Controls;
-using Microsoft.UI.Xaml.Navigation;
+using Windows.ApplicationModel;
 using WxToastNotifier.Data;
 using WxToastNotifier.Models;
 using WxToastNotifier.Security;
@@ -11,59 +11,305 @@ namespace WxToastNotifier;
 
 public sealed partial class MainPage : Page
 {
-    private readonly StringBuilder _logSb = new();
+    private const string StartupTaskId = "WxToastStartup";
+
+    private readonly Queue<string> _logLines = new();
+    private readonly DispatcherTimer _timer = new() { Interval = TimeSpan.FromSeconds(15) };
     private MessageMonitor? _monitor;
-    private ToastService? _toast;
+    private readonly ToastService _toast = new();
+    private StackedBannerWindow? _bannerWindow;
     private AppConfig _config = new();
+    private string _activeDbStorage = "";
+    private bool _starting;
+    private bool _userStopped;
+    private bool _loadingUi = true;
+    private DateTime _nextAttempt = DateTime.MinValue;
+    private DateTime _nextAccountCheck = DateTime.MinValue;
+    private bool _supervising;
 
     public MainPage()
     {
         InitializeComponent();
-        Loaded += OnLoaded;
+        _toast.Diagnostic = Log;
+        _toast.ShowStackedBanner = (message, path) => DispatcherQueue.TryEnqueue(() =>
+        {
+            if (!_config.StackedBannersEnabled) return;
+            try { (_bannerWindow ??= new StackedBannerWindow()).Add(message, path); }
+            catch (Exception ex) { Log("堆叠横幅显示失败：" + ex.Message); }
+        });
+        // 不用 Loaded：开机自启时窗口不显示，Loaded 不会触发
+        Initialize();
     }
 
-    private void OnLoaded(object sender, RoutedEventArgs e)
+    private async void Initialize()
     {
-        _config = AppConfig.Load();
+        try { _config = AppConfig.Load(); }
+        catch (Exception ex) { Log("⚠️ 配置文件损坏，使用默认值：" + ex.Message); }
+
+        // 旧版本会把自动检测结果写进配置，导致换账号后读错库；默认位置下的路径视为自动
+        if (_config.DbStorage.StartsWith(Path.Combine(
+                Environment.GetFolderPath(Environment.SpecialFolder.MyDocuments), "xwechat_files"),
+                StringComparison.OrdinalIgnoreCase))
+            _config.DbStorage = "";
 
         DbStorageBox.Text = _config.DbStorage;
         PassphraseBox.Password = _config.Passphrase ?? "";
         KeysFileBox.Text = _config.KeysFile ?? "";
-        IntervalBox.Text = _config.PollIntervalSeconds.ToString();
-        MuteColumnBox.Text = _config.MuteColumn ?? "";
+        DirectModeBox.SelectedIndex = (int)_config.DirectMode;
+        GroupModeBox.SelectedIndex = (int)_config.GroupMode;
+        AutoStartSwitch.IsOn = _config.AutoStart;
+        OverviewSwitch.IsOn = _config.OverviewEnabled;
+        _toast.OverviewEnabled = _config.OverviewEnabled;
+        StackedBannersSwitch.IsOn = _config.StackedBannersEnabled;
+        _toast.StackedBannersEnabled = _config.StackedBannersEnabled;
+        _toast.ClearOverview(); // 上次运行的计数已失效
+        await EnableBootByDefaultAsync();
+        await LoadBootSwitchAsync();
+        _loadingUi = false;
 
-        Log("配置已加载自 " + AppConfig.GetDefaultConfigPath());
+        UpdateWeChatStatus();
+        _timer.Tick += async (_, _) => await SuperviseAsync();
+        _timer.Start();
+        await SuperviseAsync();
+    }
 
-        if (string.IsNullOrWhiteSpace(DbStorageBox.Text))
+    /// <summary>每 15 秒检查微信状态，运行中每 60 秒检查账号和新增消息分片。</summary>
+    private async Task SuperviseAsync()
+    {
+        if (_supervising) return;
+        _supervising = true;
+        try { await SuperviseCoreAsync(); }
+        catch (Exception ex) { Log("后台巡检失败：" + ex.Message); }
+        finally { _supervising = false; }
+    }
+
+    private async Task SuperviseCoreAsync()
+    {
+        UpdateWeChatStatus();
+        if (_starting) return;
+
+        if (_monitor is { IsRunning: true } m)
         {
-            var auto = AppConfig.TryAutoDetectDbStorage();
-            if (!string.IsNullOrEmpty(auto))
-            {
-                DbStorageBox.Text = auto;
-                Log("✓ 自动检测到数据库目录：" + auto);
-            }
-            else
-            {
-                Log("⚠️ 未检测到数据库目录，请在配置中手动填写 db_storage 路径");
-            }
+            if (DateTime.Now < _nextAccountCheck) return;
+            _nextAccountCheck = DateTime.Now.AddSeconds(60);
+            var (dir, rekey) = await Task.Run(() => (ResolveDbStorage(), m.Database.HasUnkeyedMessageDb()));
+            var switched = dir.Length > 0 && dir != _activeDbStorage;
+            if (!switched && !rekey) return;
+            if (!m.IsRunning || _userStopped || _monitor != m) return;
+            Log(switched ? "检测到账号切换，重新连接…" : "检测到新的消息库，重新提取密钥…");
+            m.Stop();
+        }
+        else if (DateTime.Now < _nextAttempt || !_config.AutoStart || _userStopped || !WeChatProcessService.IsRunning())
+        {
+            return;
         }
 
-        ShowCurrentAccount();
-        UpdateWeChatStatus();
+        await StartMonitorAsync();
+    }
 
-        if (string.IsNullOrWhiteSpace(KeysFileBox.Text) && string.IsNullOrWhiteSpace(PassphraseBox.Password))
+    private string ResolveDbStorage() =>
+        string.IsNullOrWhiteSpace(_config.DbStorage) ? AppConfig.TryAutoDetectDbStorage() : _config.DbStorage;
+
+    private async Task StartMonitorAsync()
+    {
+        if (_starting || _monitor is { IsRunning: true }) return;
+        _starting = true;
+        StartButton.IsEnabled = false;
+        _nextAttempt = DateTime.Now.AddSeconds(30);
+        try
         {
-            Log("ℹ️ 未配置密钥：启动时将自动从微信进程内存提取（4.1+ WCDB，无需 passphrase/keysFile）");
+            var dir = await Task.Run(ResolveDbStorage);
+            if (string.IsNullOrWhiteSpace(dir))
+            {
+                Log("❌ 未找到数据库目录，请在「高级设置」里填写 db_storage 路径");
+                return;
+            }
+
+            // 密钥解析含内存扫描，放到后台线程避免阻塞 UI
+            var keys = await Task.Run(() => DbKeyProvider.Resolve(dir, _config, Log));
+            if (keys.KeysByRelPath.Count == 0)
+            {
+                Log("❌ 未解析到数据库密钥（请确认微信已登录），稍后自动重试");
+                return;
+            }
+
+            var db = new WeChatDatabase(dir, keys, _config);
+            await UpdateAccountDisplayAsync(db);
+
+            var monitor = new MessageMonitor(db, _toast, Log)
+            {
+                DirectMode = _config.DirectMode,
+                GroupMode = _config.GroupMode,
+            };
+            await Task.Run(monitor.Start);
+            if (_userStopped) { monitor.Stop(); return; }
+            _monitor = monitor;
+            _activeDbStorage = dir;
+            _nextAccountCheck = DateTime.Now.AddSeconds(60);
+        }
+        catch (Exception ex)
+        {
+            Log("❌ 启动失败，稍后自动重试：" + ex.Message);
+        }
+        finally
+        {
+            _starting = false;
+            StartButton.IsEnabled = true;
         }
     }
 
-    private void ShowCurrentAccount()
+    /// <summary>首次运行默认开启开机自启；用户之后关掉就不再自动打开。</summary>
+    private async Task EnableBootByDefaultAsync()
     {
-        var wxid = Path.GetFileName(Path.GetDirectoryName(DbStorageBox.Text.Trim()));
-        if (string.IsNullOrEmpty(wxid)) return;
+        if (_config.BootConfigured) return;
+        try
+        {
+            var task = await StartupTask.GetAsync(StartupTaskId);
+            var state = task.State == StartupTaskState.Disabled ? await task.RequestEnableAsync() : task.State;
+            Log(state is StartupTaskState.Enabled or StartupTaskState.EnabledByPolicy
+                ? "✓ 已开启开机自启（可在上方开关关闭）"
+                : "⚠️ 系统未允许开机自启，请到「设置 → 应用 → 启动」里打开");
+            _config.BootConfigured = true;
+            _config.Save();
+        }
+        catch (Exception ex) { Log("开启开机自启失败：" + ex.Message); }
+    }
 
-        AccountText.Text = "当前账户：" + wxid;
-        AccountText.Visibility = Visibility.Visible;
+    private void NotifyMode_Changed(object sender, SelectionChangedEventArgs e)
+    {
+        if (_loadingUi) return;
+        _config.DirectMode = (NotifyMode)DirectModeBox.SelectedIndex;
+        _config.GroupMode = (NotifyMode)GroupModeBox.SelectedIndex;
+        _config.Save();
+        if (_monitor == null) return;
+        _monitor.DirectMode = _config.DirectMode;
+        _monitor.GroupMode = _config.GroupMode;
+    }
+
+    private async void MutedButton_Click(object sender, RoutedEventArgs e)
+    {
+        if (_monitor is not { IsRunning: true })
+        {
+            Log("请先开始监听");
+            return;
+        }
+        var (direct, groups, unknownDirect, unknownGroups) = _monitor.MutedChats();
+        static string Names(List<string> names) => names.Count == 0 ? "无" : string.Join("、", names.OrderBy(n => n));
+        var content = new StackPanel { Spacing = 12 };
+        content.Children.Add(new TextBlock { Text = $"单聊（{direct.Count}）\n{Names(direct)}", TextWrapping = TextWrapping.Wrap });
+        content.Children.Add(new TextBlock { Text = $"群聊（{groups.Count}）\n{Names(groups)}", TextWrapping = TextWrapping.Wrap });
+        content.Children.Add(new TextBlock { Text = $"未识别状态：单聊 {unknownDirect}，群聊 {unknownGroups}。跟随微信模式下仍会提醒这些会话。请在微信中修改勿扰设置。", TextWrapping = TextWrapping.Wrap, Opacity = 0.7 });
+        var dialog = new ContentDialog
+        {
+            Title = "微信勿扰状态", CloseButtonText = "关闭", XamlRoot = XamlRoot,
+            Content = new ScrollViewer { Content = content, MaxHeight = 420 }
+        };
+        await dialog.ShowAsync();
+    }
+
+    private async Task LoadBootSwitchAsync()
+    {
+        try
+        {
+            var task = await StartupTask.GetAsync(StartupTaskId);
+            BootSwitch.IsOn = task.State is StartupTaskState.Enabled or StartupTaskState.EnabledByPolicy;
+        }
+        catch (Exception) { BootSwitch.IsEnabled = false; }
+    }
+
+    private async void BootSwitch_Toggled(object sender, RoutedEventArgs e)
+    {
+        if (_loadingUi) return;
+        try
+        {
+            var task = await StartupTask.GetAsync(StartupTaskId);
+            if (!BootSwitch.IsOn) { task.Disable(); return; }
+
+            var state = await task.RequestEnableAsync();
+            if (state is StartupTaskState.Enabled or StartupTaskState.EnabledByPolicy) return;
+            Log("⚠️ 系统未允许开机自启，请到「设置 → 应用 → 启动」里打开");
+            _loadingUi = true;
+            BootSwitch.IsOn = false;
+            _loadingUi = false;
+        }
+        catch (Exception ex) { Log("设置开机自启失败：" + ex.Message); }
+    }
+
+    private void AutoStartSwitch_Toggled(object sender, RoutedEventArgs e)
+    {
+        if (_loadingUi) return;
+        _config.AutoStart = AutoStartSwitch.IsOn;
+        _config.Save();
+    }
+
+    private void OverviewSwitch_Toggled(object sender, RoutedEventArgs e)
+    {
+        if (_loadingUi) return;
+        _config.OverviewEnabled = OverviewSwitch.IsOn;
+        _toast.OverviewEnabled = _config.OverviewEnabled;
+        if (!_config.OverviewEnabled) _toast.ClearOverview();
+        _config.Save();
+    }
+
+    private void StackedBannersSwitch_Toggled(object sender, RoutedEventArgs e)
+    {
+        if (_loadingUi) return;
+        _config.StackedBannersEnabled = StackedBannersSwitch.IsOn;
+        _toast.StackedBannersEnabled = _config.StackedBannersEnabled;
+        if (!_config.StackedBannersEnabled) _bannerWindow?.Clear();
+        _config.Save();
+    }
+
+    private void ClearOverview_Click(object sender, RoutedEventArgs e)
+    {
+        _toast.ClearOverview();
+        Log(_toast.LastOverviewError == null ? "已清空消息概览" : "清空概览失败：" + _toast.LastOverviewError);
+    }
+
+    private void PreviewOverview_Click(object sender, RoutedEventArgs e)
+    {
+        var error = _toast.ShowOverviewPreview();
+        Log(error == null ? "测试概览已静默发送，请打开通知中心查看" : "测试概览失败：" + error);
+    }
+
+    private async void TestButton_Click(object sender, RoutedEventArgs e)
+    {
+        try
+        {
+            var preview = _monitor is { IsRunning: true } monitor ? await monitor.FindAvatarPreviewAsync() : null;
+            if (preview != null)
+            {
+                _toast.Show(new NewMessage("test", "头像测试", "临时副本 · 左侧", 0),
+                    preview.Value.Path, diagnostics: true, stageImage: true);
+            }
+            else
+            {
+                var icon = Path.Combine(AppContext.BaseDirectory, "Assets", "Square44x44Logo.scale-200.png");
+                _toast.Show(new NewMessage("test", "图片显示测试", "安装包图片 · 临时副本", 0),
+                    icon, diagnostics: true, stageImage: true);
+            }
+            Log(_toast.LastError == null
+                ? preview != null ? "已提交临时副本头像测试通知" : "已提交内置图片测试通知，未找到可用微信头像"
+                : "通知发送失败：" + _toast.LastError);
+        }
+        catch (OperationCanceledException) { Log("测试已取消。"); }
+        catch (Exception ex) { Log("测试通知失败：" + ex.Message); }
+    }
+
+    private async void RefreshAvatars_Click(object sender, RoutedEventArgs e)
+    {
+        if (_monitor is not { IsRunning: true } monitor) { Log("请先开始监听"); return; }
+        var button = sender as Button;
+        if (button != null) button.IsEnabled = false;
+        try
+        {
+            Log("正在刷新最近 50 个会话的头像…");
+            var (found, total) = await monitor.RefreshAvatarsAsync();
+            Log($"头像刷新完成：成功 {found}/{total}。失败原因见前面的日志。");
+        }
+        catch (OperationCanceledException) { Log("头像刷新已取消。"); }
+        catch (Exception ex) { Log("头像刷新失败：" + ex.Message); }
+        finally { if (button != null) button.IsEnabled = true; }
     }
 
     private async Task UpdateAccountDisplayAsync(WeChatDatabase db)
@@ -95,7 +341,7 @@ public sealed partial class MainPage : Page
         Log("正在启动微信…");
         if (WeChatProcessService.Launch())
         {
-            Log("✓ 已拉起微信，登录后点击「开始监听」即可");
+            Log("✓ 已拉起微信，登录后会自动开始监听");
         }
         else
         {
@@ -104,62 +350,29 @@ public sealed partial class MainPage : Page
         UpdateWeChatStatus();
     }
 
-    private void SaveButton_Click(object sender, RoutedEventArgs e)
+    private async void SaveButton_Click(object sender, RoutedEventArgs e)
     {
         _config = BuildConfigFromUi();
         _config.Save();
         Log("✓ 配置已保存");
+        if (_monitor is { IsRunning: true })
+        {
+            _monitor.Stop();
+            await StartMonitorAsync();
+        }
     }
 
     private async void StartButton_Click(object sender, RoutedEventArgs e)
     {
-        StartButton.IsEnabled = false;
-        try
-        {
-            _config = BuildConfigFromUi();
-            _config.Save();
-
-            if (string.IsNullOrWhiteSpace(_config.DbStorage))
-            {
-                _config.DbStorage = AppConfig.TryAutoDetectDbStorage();
-                DbStorageBox.Text = _config.DbStorage;
-            }
-            if (string.IsNullOrWhiteSpace(_config.DbStorage))
-            {
-                Log("❌ 未配置数据库目录");
-                return;
-            }
-
-            // 密钥解析含内存扫描，放到后台线程避免阻塞 UI
-            var keys = await Task.Run(() => DbKeyProvider.Resolve(_config.DbStorage, _config, Log));
-            Log($"✓ 解析到 {keys.KeysByRelPath.Count} 个数据库密钥");
-            if (keys.KeysByRelPath.Count == 0)
-            {
-                Log("❌ 未解析到任何数据库密钥（请确认微信已登录运行）");
-                return;
-            }
-
-            var db = new WeChatDatabase(_config.DbStorage, keys, _config);
-
-            await UpdateAccountDisplayAsync(db);
-
-            _toast = new ToastService();
-            _monitor = new MessageMonitor(db, _toast, Log, _config.PollIntervalSeconds);
-            _monitor.NewMessage += _ => { /* 通知已在 Monitor 内推送并记录 */ };
-            _monitor.Start();
-        }
-        catch (Exception ex)
-        {
-            Log("❌ 启动失败：" + ex.Message);
-        }
-        finally
-        {
-            StartButton.IsEnabled = true;
-        }
+        _userStopped = false;
+        _config = BuildConfigFromUi();
+        _config.Save();
+        await StartMonitorAsync();
     }
 
     private void StopButton_Click(object sender, RoutedEventArgs e)
     {
+        _userStopped = true;
         _monitor?.Stop();
     }
 
@@ -168,8 +381,12 @@ public sealed partial class MainPage : Page
         DbStorage = DbStorageBox.Text.Trim(),
         Passphrase = string.IsNullOrWhiteSpace(PassphraseBox.Password) ? null : PassphraseBox.Password.Trim(),
         KeysFile = string.IsNullOrWhiteSpace(KeysFileBox.Text) ? null : KeysFileBox.Text.Trim(),
-        PollIntervalSeconds = int.TryParse(IntervalBox.Text.Trim(), out var iv) ? Math.Max(1, iv) : 2,
-        MuteColumn = string.IsNullOrWhiteSpace(MuteColumnBox.Text) ? null : MuteColumnBox.Text.Trim(),
+        AutoStart = AutoStartSwitch.IsOn,
+        OverviewEnabled = OverviewSwitch.IsOn,
+        StackedBannersEnabled = StackedBannersSwitch.IsOn,
+        DirectMode = (NotifyMode)DirectModeBox.SelectedIndex,
+        GroupMode = (NotifyMode)GroupModeBox.SelectedIndex,
+        BootConfigured = _config.BootConfigured,
     };
 
     private static readonly string LogFilePath = Path.Combine(Path.GetTempPath(), "WxToastNotifier.log");
@@ -181,8 +398,9 @@ public sealed partial class MainPage : Page
         try { File.AppendAllText(LogFilePath, entry + Environment.NewLine); } catch { }
         DispatcherQueue.TryEnqueue(() =>
         {
-            _logSb.AppendLine(entry);
-            LogText.Text = _logSb.ToString();
+            _logLines.Enqueue(entry);
+            while (_logLines.Count > 300) _logLines.Dequeue();
+            LogText.Text = string.Join(Environment.NewLine, _logLines);
             LogText.UpdateLayout();
         });
     }

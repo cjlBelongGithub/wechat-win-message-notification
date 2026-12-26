@@ -54,6 +54,11 @@ installer_output/
 # .NET (C# WinUI3)
 WxToastNotifier/bin/
 WxToastNotifier/obj/
+WxToastNotifier/AppPackages/
+.build-temp/
+/artifacts/
+**/bin/
+**/obj/
 *.user
 *.pfx
 .vs/

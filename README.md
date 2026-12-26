@@ -1,112 +1,122 @@
-﻿# 微信消息助手（WxToastNotifier）
+# 微信通知助手（WxToastNotifier）
 
-非侵入地将微信（Windows 版 4.1+）中未被免打扰的新消息，转发到 Windows 系统 Toast 通知中心。项目已由最初的 Python 版本**整体重写为 C# + WinUI 3**，以 MSIX 打包分发。
+面向 Windows 微信的桌面通知助手，将本地微信新消息显示为 Windows 系统通知。此仓库基于 [上游项目](https://github.com/TerminatorForMHT/wechat-message-assistant-windows) 的 fork 继续维护，针对实际使用中遇到的消息过滤、头像、通知行为和安装问题进行了调整。
 
-> 仅读取本地微信数据库做轮询，**不注入、不修改微信进程与文件**；解密输出全部写入系统临时目录，绝不改动微信原始数据。
+## 功能
 
-## 界面预览
+- 单聊和群聊分别设置提醒方式，可选择跟随微信免打扰、全部提醒或全部静音。
+- 尽量识别并过滤自己发送的消息。群消息显示发送人和群名，便于与单聊区分。
+- 通知展示联系人头像。优先读取本地头像，必要时下载并缓存，失败后可重试或手动刷新。
+- 点击消息通知唤起微信。微信未运行时尝试启动微信。当前版本不会自动定位到指定聊天。
+- 通过文件系统事件监听数据库变化，定期校验文件状态以应对遗漏事件。
+- 可选堆叠消息横幅，最多显示四条，最新消息在顶部。默认关闭，开启后仍保留系统通知中心记录。横幅使用与主窗口相同的 Windows Mica 材质及滑入淡入、滑出淡出动画。应用横幅可能不遵循 Windows 勿扰模式。
+- 支持图片和表情包消息提醒。表情包摘要为空时显示「[表情包]」。
+- 支持 Windows 开机启动和后台监听，开机启动时静默运行。关闭设置窗口后可继续在托盘运行。
+- 可选的通知中心概览汇总本次运行收到的消息，**默认关闭**。开启后可在设置中清空概览。
 
-通知自带联系人圆形头像，正文即消息内容：
-
-<img src="src/md/弹窗.png" width="640" alt="Toast 通知带头像">
-
-桌面右下角弹出的实际效果：
-
-<img src="src/md/全屏弹窗效果.png" width="720" alt="全屏下的通知效果">
-
-通知中心里的消息列表（每条都带发送人头像）：
-
-<img src="src/md/消息列表.png" width="720" alt="通知中心消息列表">
-
-主窗口（配置 + 实时日志）：
-
-<img src="src/md/主窗口.png" width="720" alt="主窗口">
-
-## 功能特性
-
-- **通知显示头像**：启动时按 `contact.small_head_url` 建立 username → 头像路径映射，缺失的并发后台下载；推送时只做字典查询，不拖慢速度。
-- **免打扰过滤**：群聊看 `contact.chat_room_notify`，单聊看 `contact.flag` 第 9 位（`0x200`），两者任一生效即静音。
-- **过滤自己发出的消息**：`real_sender_id` 是 `message_*.db` 中 `Name2Id` 表的 rowid，按当前账号 username 动态解析出自己的 id 后比对（不再写死常量）；并用 `SessionTable.last_msg_locald_id` 精确定位会话最后一条消息。
-- **密钥自动提取**：基于 WCDB `Config.Cipher` 配置对象定位 + HMAC 校验（微信 4.1.15+），无需注入、无封号风险。
-- **数据库解密**：SQLCipher 解密 `session.db` / `contact.db` / `message_0.db` 到临时目录后只读分析。
-- **接近实时的推送**：30ms 轻量轮询检测 db 文件变化，变了才解密，追平原 Python 版的响应速度。
-- **多账户自动识别**：自动选择写入时间最新的数据库作为当前登录账户。
-- **当前账户显示微信号**：优先 `contact.alias`（微信号），为空则回退昵称。
-- **微信拉起**：启动时检测微信是否运行，未运行则显示「打开微信」按钮。
-- **最小化到托盘**：关闭窗口即隐藏到托盘，右键菜单为 WinUI 3 原生样式。
+Windows 通知顶部的应用名称由系统管理。发送人名称显示在通知正文标题中。
 
 ## 环境要求
 
-- Windows 10 1809（`10.0.17763`）及以上，或 Windows 11
-- 微信 for Windows **4.1+**（登录且已运行）
-- 构建需要 .NET 9 SDK + Windows App SDK
+- Windows 10 1809（10.0.17763）及以上，或 Windows 11。
+- Windows 微信 4.1+，已登录并运行。数据库结构和密钥提取方式可能随微信版本变化，部分版本可能无法使用。
+- 从源码安装需要 .NET 11 SDK。安装脚本可尝试通过 winget 安装 SDK。
+- 安装脚本需要管理员 PowerShell，用于导入本机签名证书并安装 MSIX。首次构建需要访问 NuGet。
 
-## 安装（二进制）
+## 安装发布包
 
-1. 以**管理员**身份打开 PowerShell，把自签名根证书加入「本地计算机」受信任根（否则报 `0x800B0109`）：
+解压 x64 发布包，在管理员 PowerShell 中运行：
 
-   ```powershell
-   certutil -addstore -f Root .\WxToastNotifier.cer
-   ```
+~~~powershell
+powershell -ExecutionPolicy Bypass -File .\install.ps1
+~~~
 
-2. 安装 MSIX 包：
+安装需要 x64 .NET 11 Runtime。脚本在缺少运行时时尝试通过 winget 安装，并校验 MSIX 与证书的摘要及签名匹配。自签名证书会导入本机 TrustedPeople，请先核实发布来源和证书指纹。安装包内已包含 Windows App SDK。
 
-   ```powershell
-   Add-AppxPackage -Path .\WxToastNotifier_2.2.7.0_x64.msix
-   ```
+## 从源码安装
 
-3. 从「开始」菜单打开「WxToastNotifier」。
+在项目目录打开管理员 PowerShell，执行
 
-> 证书仅用于给 MSIX 签名，`.cer` 为公钥（随包分发）；`.pfx` 含私钥，仅构建机保留，请勿分发或提交。
+~~~powershell
+powershell -ExecutionPolicy Bypass -File .\install.ps1
+~~~
+
+脚本还原依赖、生成或复用本机签名证书、构建 MSIX 并安装。再次运行会根据已安装版本生成较高的包版本，便于更新。签名证书导入本机 TrustedPeople 证书存储区。请仅运行你已审阅的脚本。
+
+NuGet 直连适合代理导致 SSL EOF 的环境
+
+~~~powershell
+.\install.ps1 -NoProxyForNuGet
+~~~
+
+也可以指定可信的 NuGet 源
+
+~~~powershell
+.\install.ps1 -NuGetSource "https://你的源/v3/index.json"
+~~~
 
 ## 使用
 
-1. 打开应用，确认界面已自动检测到 `db_storage` 目录（未检测到则手动填写）。
-2. 微信已在运行并登录的情况下，点「开始监听」。
-3. 之后他人发来未处于免打扰会话的消息，右下角会弹出系统通知。
+1. 登录 Windows 微信，打开开始菜单中的「微信消息」。
+2. 默认自动查找当前账号的 `db_storage` 并尝试启动监听。无法自动识别时，在高级设置中填写目录。
+3. 分别设置单聊和群聊提醒方式。通知中心概览默认关闭，可按需开启。
+4. 使用「发送测试通知」检查系统通知；遇到头像问题可使用「刷新头像缓存」。
+5. 可在设置中管理开机启动。Windows 可能通过系统启动应用设置限制启用状态。
 
-配置项（保存于 `%LocalAppData%\WxToastNotifier\config.json`）：
+开机启动和监听自动启动是两个独立设置。手动打开应用可查看设置和日志。点击通知只尝试唤起微信，能否将窗口置于前台受 Windows 和微信状态影响。
 
-- `DbStorage`：微信 `db_storage` 目录
-- `Passphrase`：可选，微信 4.1+ 的数据库 passphrase（一般无需填写，密钥自动提取）
-- `PollIntervalSeconds`：轮询兜底间隔（实际推送由 30ms 文件变化检测驱动）
+## 常见问题
 
-## 工作原理
+### NuGet 报 NU1301、SSL EOF 或 NU1900
 
-1. **密钥提取**：从微信进程内存定位 WCDB `Config.Cipher` 锚点，解码 + HMAC 校验得到每个数据库的密钥。
-2. **变化检测**：每 30ms 比对 `session.db` / `contact.db`（含 `-wal`）的大小与修改时间，绝不解密。
-3. **解密与读取**：检测到变化后，SQLCipher 解密到临时目录并读取会话/联系人，依据免打扰与「自己消息」过滤。
-4. **通知**：通过 `Windows.UI.Notifications.ToastNotificationManager`（WinRT，MSIX 下无需额外 COM 注册）弹出系统 Toast。
+检查网络和代理
 
-## 项目结构
+~~~powershell
+dotnet nuget list source
+curl.exe -I https://api.nuget.org/v3/index.json
+~~~
 
-```
-WxToastNotifier/
-├── App.xaml(.cs)              应用入口与生命周期
-├── MainWindow.xaml(.cs)       主窗口 + 托盘实现（H.NotifyIcon.WinUI）
-├── MainPage.xaml(.cs)         设置/状态/日志界面
-├── Package.appxmanifest       MSIX 清单
-├── WxToastNotifier.csproj     项目与打包配置
-├── Data/WeChatDatabase.cs     数据库解密与读取、免打扰判定
-├── Models/                    AppConfig、SessionRecord 等模型
-├── Security/                  密钥提取（WeChatKeyExtractor）、解密（WeChatCrypto）、密钥提供（DbKeyProvider）
-└── Services/                  MessageMonitor（30ms 检测）、ToastService、AvatarService（头像缓存）、WeChatProcessService
-```
+若代理影响访问，尝试 `-NoProxyForNuGet`。该选项仅在还原期间调整当前进程的 `no_proxy`。也可使用可访问的可信源。不要关闭 TLS 证书验证。
 
-## 构建
+### MSIX 提示 0x80073CFB
 
-```powershell
-# 生成 MSIX 安装包（Release / x64，需先配置 PackageCertificateKeyFile 或改为 Thumbprint）
-dotnet build .\WxToastNotifier\WxToastNotifier.csproj -c Release -p:Platform=x64 -p:GenerateAppxPackageOnBuild=true
+相同包标识和版本号的内容发生变化时，Windows 可能拒绝安装。请通过最新的 `install.ps1` 构建安装，脚本会递增版本。若仍失败，检查 AppX 部署事件日志和已安装包版本。
 
-# 产物位于
-# WxToastNotifier\AppPackages\WxToastNotifier_2.2.7.0_x64_Test\WxToastNotifier_2.2.7.0_x64.msix
-```
+### 收不到通知或头像不显示
 
-## 免责声明
+确认微信已登录、监听已启动，并检查 Windows 的通知权限、勿扰模式以及单聊和群聊提醒设置。可通过测试通知区分系统通知问题和微信数据读取问题。头像下载失败时会重试，也可手动刷新。部分微信版本的数据结构变化可能导致识别失败，请附上脱敏日志和微信版本提交问题。
 
-本工具仅用于个人效率用途，读取本地数据库做消息提醒，不注入、不篡改微信客户端。请遵守微信相关服务条款，开发者不对使用结果承担任何责任。
+## 工作原理与隐私
 
-## License
+安装在启用 EFS 的驱动器时，通知可能无法读取加密头像。程序会为系统通知创建临时未加密图片副本，原缓存保持原样。使用此方式的通知在一天后过期，临时副本超过两天后会在后续使用时清理。副本位于当前用户临时目录的 `WxToastNotifierToastImages`，请留意其隐私风险。
 
-见 [LICENSE](LICENSE)。
+程序通过本地微信数据识别会话变化，读取数据库所需的密钥可能从微信进程内存中提取。数据库解密结果写入临时目录，原始数据库不应被修改。头像缺失时可能通过微信提供的地址请求图片。
+
+数据库、密钥、配置、日志和头像缓存可能包含个人信息。请勿将这些文件提交到仓库或公开上传。使用前请自行评估微信服务条款及相关风险。此工具为个人使用提供，不保证适配所有微信版本。
+
+## 开发与测试
+
+项目使用 C#、WinUI 3、Windows App SDK 和 MSIX。主要代码位于 `WxToastNotifier/`，安装辅助脚本位于 `scripts/`。
+
+~~~powershell
+dotnet run --project .\tests\RulesTests
+dotnet run --project .\tests\SourceCheck
+dotnet build .\WxToastNotifier\WxToastNotifier.csproj -c Release --runtime win-x64 --self-contained false -p:Platform=x64 -p:GenerateAppxPackageOnBuild=false
+~~~
+
+实际通知、启动任务和微信窗口唤起需要在 Windows 上安装后验证。
+
+## 构建签名发布包
+
+使用具有私钥的 CN=WxToastNotifier 代码签名证书，并指定 Windows SDK 的 signtool.exe。版本取自 Package.appxmanifest。
+
+~~~powershell
+.\scripts\Build-Release.ps1 -CertificateThumbprint "证书指纹" -SignToolPath "C:\路径\signtool.exe"
+~~~
+
+发布文件写入 artifacts 下的版本目录。相同版本目录已存在时脚本会停止，以免覆盖已有发布文件。
+
+## 致谢与许可
+
+感谢[上游项目](https://github.com/TerminatorForMHT/wechat-message-assistant-windows)及其贡献者的工作。此 fork 在上游代码基础上维护，使用 [MIT License](LICENSE)。
+

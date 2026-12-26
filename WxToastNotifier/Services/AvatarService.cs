@@ -1,16 +1,23 @@
-using System.Collections.Concurrent;
 using System.Net.Http;
-using WxToastNotifier.Models;
+using System.Collections.Concurrent;
+using Windows.Graphics.Imaging;
+using Windows.Storage.Streams;
+using WxToastNotifier.Data;
 
 namespace WxToastNotifier.Services;
 
-/// <summary>
-/// 联系人头像本地缓存：启动时按 head_img_md5 落盘刷新一次映射，
-/// 缺失的头像后台并发下载；推送路径只做 O(1) 字典查询，不影响推送速度。
-/// </summary>
+/// <summary>联系人/群头像的本地缓存，只在需要推送时读取。</summary>
 public sealed class AvatarService
 {
-    private static readonly HttpClient Http = new() { Timeout = TimeSpan.FromSeconds(8) };
+    private static readonly HttpClient Http = new()
+    {
+        Timeout = TimeSpan.FromSeconds(3),
+        MaxResponseContentBufferSize = 2 * 1024 * 1024
+    };
+    private static readonly TimeSpan UrlCacheLifetime = TimeSpan.FromHours(24);
+    private static readonly TimeSpan RetryDelay = TimeSpan.FromSeconds(30);
+    private readonly ConcurrentDictionary<string, DateTime> _retryAfter = new(StringComparer.Ordinal);
+    private long _refreshRequestedTicks;
 
     private readonly string _cacheDir = Path.Combine(CacheRoot(), "avatars");
     private readonly Action<string> _log;
@@ -25,84 +32,156 @@ public sealed class AvatarService
         catch { return Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "WxToastNotifier"); }
     }
 
-    public string CacheDirectory => _cacheDir;
+    private readonly WeChatDatabase _db;
 
-    /// <summary>username → 头像文件路径（仅缓存命中的入表）。</summary>
-    private ConcurrentDictionary<string, string> _map = new(StringComparer.Ordinal);
+    public AvatarService(WeChatDatabase db, Action<string> log)
+    {
+        _db = db;
+        _log = log;
+    }
 
-    public AvatarService(Action<string> log) => _log = log;
+    /// <summary>下次收到对应消息时重新尝试头像源，保留历史通知引用的图片。</summary>
+    public void RequestRefresh()
+    {
+        Interlocked.Exchange(ref _refreshRequestedTicks, DateTime.UtcNow.Ticks);
+        _retryAfter.Clear();
+    }
 
-    public string? TryGet(string username) =>
-        _map.TryGetValue(username, out var p) ? p : null;
-
-    /// <summary>刷新 username→头像 映射；未缓存的后台下载，完成后自动入表。不阻塞调用方。</summary>
-    public void Refresh(IEnumerable<ContactEntry> contacts)
+    /// <summary>
+    /// 取某会话的头像文件：优先微信本地头像库（群头像也在里面），没有再按 URL 下载（最多等 2 秒）。
+    /// </summary>
+    public string? TryGet(string username, string? url, string? bigUrl = null)
     {
         try
         {
             Directory.CreateDirectory(_cacheDir);
-            var map = new ConcurrentDictionary<string, string>(StringComparer.Ordinal);
-            var toDownload = new List<(string User, string Url, string Path)>();
+            byte[]? bytes = null;
+            var reason = "本地头像库无记录";
+            try { bytes = _db.ReadHeadImage(username); }
+            catch (Exception ex) { reason = "本地头像库不可读：" + ex.Message; }
 
-            foreach (var c in contacts)
+            bytes = NormalizeImage(bytes);
+            if (MessageRules.ImageExtension(bytes) is { } ext)
+                return Save(Md5Hex(username) + "-" + Convert.ToHexString(System.Security.Cryptography.MD5.HashData(bytes!)), ext, bytes!);
+
+            var userKey = Md5Hex(username);
+            var localCached = Directory.EnumerateFiles(_cacheDir, userKey + "-*")
+                .Where(f => !f.EndsWith(".tmp", StringComparison.OrdinalIgnoreCase))
+                .OrderByDescending(File.GetLastWriteTimeUtc).FirstOrDefault(IsValidCachedImage);
+            foreach (var candidate in new[] { url, bigUrl }.Where(u => !string.IsNullOrWhiteSpace(u)).Distinct())
             {
-                if (string.IsNullOrEmpty(c.Username) || string.IsNullOrEmpty(c.SmallHeadUrl)) continue;
-
-                // head_img_md5 常为空，用 URL 的 md5 兜底（头像更换时 URL 会变，自然失效重下）
-                var key = !string.IsNullOrEmpty(c.HeadImgMd5) ? c.HeadImgMd5! : Md5Hex(c.SmallHeadUrl);
-                var path = Path.Combine(_cacheDir, key + ".jpg");
-                if (File.Exists(path) && new FileInfo(path).Length > 0)
-                    map[c.Username] = path;
-                else
-                    toDownload.Add((c.Username, c.SmallHeadUrl, path));
+                if (MessageRules.AvatarUri(candidate) is not { } imageUri) continue;
+                var key = Md5Hex(candidate!);
+                var cached = Directory.EnumerateFiles(_cacheDir, key + "-*")
+                    .Concat(Directory.EnumerateFiles(_cacheDir, key + ".*"))
+                    .Where(f => !f.EndsWith(".tmp", StringComparison.OrdinalIgnoreCase))
+                    .OrderByDescending(File.GetLastWriteTimeUtc)
+                    .FirstOrDefault(IsValidCachedImage);
+                var refreshTicks = Interlocked.Read(ref _refreshRequestedTicks);
+                if (cached != null && File.GetLastWriteTimeUtc(cached) >= DateTime.UtcNow - UrlCacheLifetime &&
+                    File.GetLastWriteTimeUtc(cached).Ticks >= refreshTicks) return cached;
+                if (_retryAfter.TryGetValue(key, out var retryAt) && DateTime.UtcNow < retryAt)
+                {
+                    if (cached != null) localCached ??= cached;
+                    continue;
+                }
+                try
+                {
+                    var downloaded = NormalizeImage(Http.GetByteArrayAsync(imageUri).GetAwaiter().GetResult());
+                    if (MessageRules.ImageExtension(downloaded) is { } e)
+                    {
+                        var path = Save(key + "-" + Convert.ToHexString(
+                            System.Security.Cryptography.MD5.HashData(downloaded!)), e, downloaded!);
+                        File.SetLastWriteTimeUtc(path, DateTime.UtcNow);
+                        _retryAfter.TryRemove(key, out _);
+                        return path;
+                    }
+                    reason += "，URL 返回的不是可用图片";
+                }
+                catch (Exception ex) { reason += "，头像 URL 请求失败：" + ex.Message; }
+                _retryAfter[key] = DateTime.UtcNow + RetryDelay;
+                _log($"头像刷新失败 {username}：{reason}" + (cached != null ? "，暂用旧缓存" : ""));
+                localCached ??= cached;
             }
-
-            _map = map;
-            _log($"✓ 头像缓存：{map.Count} 个本地可用，{toDownload.Count} 个后台下载");
-
-            if (toDownload.Count > 0)
-                _ = Task.Run(() => DownloadAll(toDownload));
+            if (localCached != null) return localCached;
+            _log($"⚠️ 无头像 {username}（{reason}）");
         }
         catch (Exception ex)
         {
-            _log($"⚠️ 头像缓存刷新失败：{ex.Message}");
+            _log($"⚠️ 头像获取失败 {username}：{ex.Message}");
         }
+        return null;
+    }
+
+    private static bool IsValidCachedImage(string path)
+    {
+        try
+        {
+            var info = new FileInfo(path);
+            if (info.Length is < 8 or > 2 * 1024 * 1024) return false;
+            var bytes = File.ReadAllBytes(path);
+            return MessageRules.ImageExtension(bytes) switch
+            {
+                ".jpg" => bytes.Length >= 4 && bytes[^2] == 0xff && bytes[^1] == 0xd9,
+                ".png" => bytes.Length >= 12 && bytes.AsSpan(bytes.Length - 8, 4).SequenceEqual("IEND"u8),
+                ".gif" => bytes[^1] == 0x3b,
+                _ => false
+            };
+        }
+        catch { return false; }
+    }
+
+    private static byte[]? NormalizeImage(byte[]? bytes)
+    {
+        if (bytes is not { Length: >= 8 } || bytes.Length > 10 * 1024 * 1024) return null;
+        try { return ConvertImageAsync(bytes).GetAwaiter().GetResult(); }
+        catch { return null; } // 系统缺少 WebP 解码器时继续尝试头像 URL。
+    }
+
+    private static async Task<byte[]> ConvertImageAsync(byte[] bytes)
+    {
+        using var input = new InMemoryRandomAccessStream();
+        using (var writer = new DataWriter(input.GetOutputStreamAt(0)))
+        {
+            writer.WriteBytes(bytes);
+            await writer.StoreAsync();
+            writer.DetachStream();
+        }
+        var decoder = await BitmapDecoder.CreateAsync(input);
+        if (decoder.PixelWidth == 0 || decoder.PixelHeight == 0) throw new InvalidOperationException("头像尺寸无效");
+        var scale = Math.Min(1.0, 256.0 / Math.Max(decoder.PixelWidth, decoder.PixelHeight));
+        var width = Math.Max(1u, (uint)(decoder.PixelWidth * scale));
+        var height = Math.Max(1u, (uint)(decoder.PixelHeight * scale));
+        var transform = new BitmapTransform { ScaledWidth = width, ScaledHeight = height };
+        var pixels = await decoder.GetPixelDataAsync(BitmapPixelFormat.Bgra8, BitmapAlphaMode.Premultiplied,
+            transform, ExifOrientationMode.IgnoreExifOrientation, ColorManagementMode.DoNotColorManage);
+        using var output = new InMemoryRandomAccessStream();
+        var encoder = await BitmapEncoder.CreateAsync(BitmapEncoder.PngEncoderId, output);
+        encoder.SetPixelData(BitmapPixelFormat.Bgra8, BitmapAlphaMode.Premultiplied,
+            width, height, decoder.DpiX, decoder.DpiY, pixels.DetachPixelData());
+        await encoder.FlushAsync();
+        using var reader = new DataReader(output.GetInputStreamAt(0));
+        await reader.LoadAsync(checked((uint)output.Size));
+        var png = new byte[checked((int)output.Size)];
+        reader.ReadBytes(png);
+        return png;
+    }
+
+    private string Save(string name, string ext, byte[] bytes)
+    {
+        var path = Path.Combine(_cacheDir, name + ext);
+        if (!File.Exists(path) || !File.ReadAllBytes(path).AsSpan().SequenceEqual(bytes))
+        {
+            var temp = path + "." + Guid.NewGuid().ToString("N") + ".tmp";
+            File.WriteAllBytes(temp, bytes);
+            File.Move(temp, path, true);
+        }
+        return path;
     }
 
     private static string Md5Hex(string s)
     {
         var bytes = System.Security.Cryptography.MD5.HashData(System.Text.Encoding.UTF8.GetBytes(s));
         return Convert.ToHexString(bytes).ToLowerInvariant();
-    }
-
-    private async Task DownloadAll(List<(string User, string Url, string Path)> items)
-    {
-        using var sem = new SemaphoreSlim(4);
-        var tasks = items.Select(async it =>
-        {
-            await sem.WaitAsync();
-            try
-            {
-                var bytes = await Http.GetByteArrayAsync(it.Url);
-                if (bytes.Length > 0)
-                {
-                    var tmp = it.Path + ".tmp";
-                    await File.WriteAllBytesAsync(tmp, bytes);
-                    File.Move(tmp, it.Path, true);
-                    _map[it.User] = it.Path;
-                }
-            }
-            catch (Exception)
-            {
-                // 单个头像失败不影响整体推送
-            }
-            finally
-            {
-                sem.Release();
-            }
-        });
-
-        await Task.WhenAll(tasks);
-        _log($"✓ 头像下载完成，当前共 {_map.Count} 个可用");
     }
 }

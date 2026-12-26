@@ -61,7 +61,7 @@ public static class WeChatKeyExtractor
             var h = OpenProcess(ProcessVmRead | ProcessQueryInformation, false, pid);
             if (h == IntPtr.Zero)
             {
-                log?.Invoke($"[WARN] 无法打开进程 PID={pid}，跳过");
+                log?.Invoke("[WARN] 无法读取微信进程，跳过");
                 continue;
             }
 
@@ -74,7 +74,7 @@ public static class WeChatKeyExtractor
 
                 var tested = new HashSet<string>(StringComparer.Ordinal);
                 int found = ScanProcess(reader, needles, dbs, keyBySalt, remainingSalts, tested, log);
-                log?.Invoke($"  [WCDB] PID={pid} 提取到 {found} 个密钥（累计 {keyBySalt.Count}/{totalSalts}）");
+                log?.Invoke($"  [WCDB] 本进程提取到 {found} 个密钥（累计 {keyBySalt.Count}/{totalSalts}）");
             }
             finally
             {
@@ -169,7 +169,7 @@ public static class WeChatKeyExtractor
                             keyBySalt[saltHex] = cand;
                             remainingSalts.Remove(saltHex);
                             found++;
-                            log?.Invoke($"  [WCDB FOUND] salt={saltHex}");
+                            log?.Invoke("  [WCDB FOUND] 已找到数据库密钥");
                             break;
                         }
                     }
@@ -189,7 +189,7 @@ public static class WeChatKeyExtractor
             {
                 if (!WeChatCrypto.VerifyKey(knownKey, page1)) continue;
                 keyBySalt[saltHex] = knownKey;
-                log?.Invoke($"  [CROSS] salt={saltHex} 复用已知密钥");
+                log?.Invoke("  [CROSS] 已复用数据库密钥");
                 break;
             }
         }
@@ -241,7 +241,7 @@ public static class WeChatKeyExtractor
             try
             {
                 list.Add((checked((uint)p.Id), p.WorkingSet64));
-                log?.Invoke($"[+] Weixin.exe PID={p.Id} ({p.WorkingSet64 / 1024 / 1024}MB)");
+                log?.Invoke("[+] 已发现微信进程");
             }
             finally { p.Dispose(); }
         }

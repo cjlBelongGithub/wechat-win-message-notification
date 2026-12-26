@@ -20,6 +20,9 @@
                 <Button x:Name="OpenWeChatButton" Content="打开微信"
                         Style="{StaticResource AccentButtonStyle}"
                         Visibility="Collapsed" Click="OpenWeChatButton_Click" />
+                <Button Content="重新检测" Click="RetryDetectButton_Click" />
+                <Button Content="选择文件夹" Click="PickFolderButton_Click" />
+                <Button Content="切换账号" Click="SwitchAccountButton_Click" />
             </StackPanel>
 
             <TextBlock x:Name="AccountText" Text="当前账户：—"
@@ -76,7 +79,7 @@
                       HorizontalContentAlignment="Stretch">
                 <StackPanel Spacing="8">
                     <TextBox x:Name="DbStorageBox" Header="数据库目录 (db_storage)"
-                             PlaceholderText="留空 = 自动检测当前登录账号" />
+                             PlaceholderText="留空 = 自动检测；一般不需要填写" />
                     <PasswordBox x:Name="PassphraseBox" Header="passphrase（64 位 hex）"
                                  PlaceholderText="留空 = 自动从微信内存提取密钥" />
                     <TextBox x:Name="KeysFileBox" Header="keysFile（all_keys.json 路径）"

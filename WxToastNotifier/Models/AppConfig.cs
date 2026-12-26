@@ -17,6 +17,9 @@ public sealed class AppConfig
     /// <summary>微信 db_storage 目录；留空 = 自动检测当前登录账号（推荐）。</summary>
     public string DbStorage { get; set; } = "";
 
+    /// <summary>用户从候选账号中明确选择的目录；留空表示自动选择。</summary>
+    public string SelectedDbStorage { get; set; } = "";
+
     /// <summary>微信 4.1+ passphrase，64 位 hex 或 32 字节原文；与 KeysFile 二选一。</summary>
     public string? Passphrase { get; set; }
 
@@ -60,41 +63,69 @@ public sealed class AppConfig
     }
 
     /// <summary>
-    /// 自动定位微信 db_storage。多账户时选 db 最近写入的那个（当前登录账户）。
+    /// 自动定位微信 db_storage。保留此方法供旧调用方使用；多候选时返回最近活动的候选。
     /// </summary>
     public static string TryAutoDetectDbStorage()
     {
-        var roots = CandidateRoots().Where(Directory.Exists).Distinct(StringComparer.OrdinalIgnoreCase).ToList();
-        if (roots.Count == 0) return "";
+        return DiscoverDbStorageCandidates().OrderByDescending(c => c.LastActivity).FirstOrDefault()?.Path ?? "";
+    }
 
-        string? best = null;
-        var bestTime = DateTime.MinValue;
+    public sealed record DbStorageCandidate(string Path, string AccountId, DateTime LastActivity, int DatabaseCount)
+    {
+        public string DisplayName => $"{AccountId}（最近活动：{LastActivity:yyyy-MM-dd HH:mm}，数据库 {DatabaseCount} 个）";
+    }
 
-        foreach (var wxidDir in roots.SelectMany(Directory.EnumerateDirectories))
+    /// <summary>返回所有可读的候选账号；单个目录损坏或无权限时跳过。</summary>
+    public static IReadOnlyList<DbStorageCandidate> DiscoverDbStorageCandidates()
+    {
+        var result = new List<DbStorageCandidate>();
+        IEnumerable<string> roots;
+        try { roots = CandidateRoots().Where(Directory.Exists).Distinct(StringComparer.OrdinalIgnoreCase).ToList(); }
+        catch { return result; }
+
+        foreach (var root in roots)
         {
-            var db = Path.Combine(wxidDir, "db_storage");
-            if (!Directory.Exists(db)) continue;
-
-            var latest = DateTime.MinValue;
-            try
+            IEnumerable<string> accountDirs;
+            try { accountDirs = Directory.EnumerateDirectories(root).ToList(); }
+            catch { continue; }
+            foreach (var accountDir in accountDirs)
             {
-                latest = Directory.EnumerateFiles(db, "*.db", SearchOption.AllDirectories)
-                    .Select(f => { try { return File.GetLastWriteTime(f); } catch { return DateTime.MinValue; } })
-                    .DefaultIfEmpty(DateTime.MinValue)
-                    .Max();
-            }
-            catch (Exception)
-            {
-                continue;
-            }
-
-            if (latest > bestTime)
-            {
-                bestTime = latest;
-                best = db;
+                var db = Path.Combine(accountDir, "db_storage");
+                if (!Directory.Exists(db)) continue;
+                try
+                {
+                    var files = Directory.EnumerateFiles(db, "*.db", SearchOption.AllDirectories)
+                        .Where(f => !f.EndsWith("-wal", StringComparison.OrdinalIgnoreCase) &&
+                                    !f.EndsWith("-shm", StringComparison.OrdinalIgnoreCase))
+                        .ToList();
+                    if (files.Count == 0) continue;
+                    var latest = files.Select(FileActivityTime).Concat(
+                        files.SelectMany(f => new[] { f + "-wal", f + "-shm" }).Select(FileActivityTime))
+                        .DefaultIfEmpty(DateTime.MinValue).Max();
+                    var accountId = new DirectoryInfo(accountDir).Name;
+                    result.Add(new DbStorageCandidate(db, accountId, latest, files.Count));
+                }
+                catch { }
             }
         }
-        return best ?? "";
+        return result.GroupBy(c => c.Path, StringComparer.OrdinalIgnoreCase)
+            .Select(g => g.OrderByDescending(c => c.LastActivity).First())
+            .OrderByDescending(c => c.LastActivity).ToList();
+    }
+
+    public static bool IsValidDbStorage(string path)
+    {
+        try
+        {
+            return Directory.Exists(path) && Directory.EnumerateFiles(path, "*.db", SearchOption.AllDirectories).Any();
+        }
+        catch { return false; }
+    }
+
+    private static DateTime FileActivityTime(string path)
+    {
+        try { return File.Exists(path) ? File.GetLastWriteTime(path) : DateTime.MinValue; }
+        catch { return DateTime.MinValue; }
     }
 
     /// <summary>默认位置是「文档\xwechat_files」；改过存储位置的，微信会记在 %APPDATA% 的 ini 里。</summary>

@@ -128,7 +128,7 @@ public sealed class MessageMonitor
         _db.IntrospectSchema();
         _contacts = _db.ReadContacts();
         var self = _self = _db.ResolveSelfUsername();
-        _log(self != null ? $"✓ 已识别当前账号：{self}" : "⚠️ 未能识别当前账号，自己发的消息只能按未读数过滤");
+        _log(self != null ? "✓ 已识别当前账号" : "⚠️ 未能识别当前账号，自己发的消息只能按未读数过滤");
         RefreshMuteFlags();
         var watcher = new DatabaseChangeWatcher(_db.DbStorage, _log);
         try
@@ -199,7 +199,7 @@ public sealed class MessageMonitor
             catch (OperationCanceledException) when (token.IsCancellationRequested) { break; }
             catch (Exception ex)
             {
-                _log($"监听处理异常，将重试：{ex.Message}");
+                _log($"监听处理异常，将重试（{ex.GetType().Name}）");
                 retryAt = DateTime.UtcNow.AddMilliseconds(500);
                 if (_pending.Count > 0) _nextPendingCheck = retryAt;
             }
@@ -281,9 +281,8 @@ public sealed class MessageMonitor
             var mode = isGroup ? GroupMode : DirectMode;
             if (MessageRules.ShouldSkip(mode, _muteFlags.GetValueOrDefault(s.Username)))
             {
-                var info = MessageRules.Compose(s, _contacts);
                 var why = mode == NotifyMode.None ? "已设为不提醒" : "微信免打扰";
-                _log($"[跳过·{why}] {(isGroup ? "群聊 " + info.GroupName : "单聊 " + info.DisplayName)}");
+                _log($"[跳过·{why}]");
                 continue;
             }
 
@@ -336,8 +335,7 @@ public sealed class MessageMonitor
         _toast.AddToOverview(msg);
         if (_toast.LastOverviewError != null) _log($"⚠️ 概览更新失败：{_toast.LastOverviewError}");
         NewMessage?.Invoke(msg);
-        var where = msg.GroupName == null ? msg.DisplayName : $"{msg.GroupName} / {msg.DisplayName}";
-        _log($"[通知] {where}: {msg.Content}");
+        _log("[通知] 已发送");
     }
 
     private int _lastMutedCount = -1;

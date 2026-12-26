@@ -15,6 +15,7 @@ namespace WxToastNotifier;
 public partial class App : Application
 {
     private MainWindow? _window;
+    public MainWindow? MainWindow => _window;
     
     /// <summary>
     /// Initializes the singleton application object.  This is the first line of authored code
@@ -66,7 +67,7 @@ public partial class App : Application
             {
                 if (!WeChatProcessService.ActivateOrLaunch()) LogActivationFailure("未找到或无法启动微信");
             }
-            catch (Exception ex) { LogActivationFailure(ex.Message); }
+            catch (Exception ex) { LogActivationFailure(ex.GetType().Name); }
         }
         return true;
     }

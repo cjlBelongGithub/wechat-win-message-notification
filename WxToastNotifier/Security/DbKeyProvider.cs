@@ -44,7 +44,7 @@ public static class DbKeyProvider
         }
         catch (Exception ex)
         {
-            log?.Invoke($"⚠️ 内存扫描失败：{ex.Message}");
+            log?.Invoke($"⚠️ 内存扫描失败（{ex.GetType().Name}）");
         }
 
         // 2. 剩余数据库用既有 all_keys.json 补齐

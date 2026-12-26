@@ -29,7 +29,7 @@ public sealed class ToastService
             {
                 SendOverview(_overview, "overview");
             }
-            catch (Exception ex) { LastOverviewError = ex.Message; return; }
+            catch (Exception ex) { LastOverviewError = ex.GetType().Name; return; }
             LastOverviewError = null;
         }
     }
@@ -53,7 +53,7 @@ public sealed class ToastService
         sample.Add(new NewMessage("demo1", "测试联系人", "你好", 0));
         sample.Add(new NewMessage("demo2", "测试成员", "会议开始了", 0, "测试群"));
         try { SendOverview(sample, "ovpreview"); return null; }
-        catch (Exception ex) { return ex.Message; }
+        catch (Exception ex) { return ex.GetType().Name; }
     }
 
     public void ClearOverview()
@@ -67,7 +67,7 @@ public sealed class ToastService
                 ToastNotificationManager.History.Remove("ovpreview", "overview");
                 LastOverviewError = null;
             }
-            catch (Exception ex) { LastOverviewError = ex.Message; }
+            catch (Exception ex) { LastOverviewError = ex.GetType().Name; }
         }
     }
 
@@ -81,7 +81,7 @@ public sealed class ToastService
                 (stageImage || (!diagnostics && ToastImageStore.IsEncrypted(avatarPath))))
             {
                 try { stagedUri = ToastImageStore.Stage(avatarPath); staged = true; }
-                catch (Exception ex) { Diagnostic?.Invoke("通知头像临时副本创建失败：" + ex.Message); }
+                catch (Exception ex) { Diagnostic?.Invoke("通知头像临时副本创建失败（" + ex.GetType().Name + "）"); }
             }
             if (stageImage && !staged)
                 throw new IOException("无法创建测试图片临时副本");
@@ -116,7 +116,7 @@ public sealed class ToastService
         }
         catch (Exception ex)
         {
-            LastError = ex.Message;
+            LastError = ex.GetType().Name;
         }
     }
 

@@ -58,7 +58,7 @@ public sealed class AvatarService
             byte[]? bytes = null;
             var reason = "本地头像库无记录";
             try { bytes = _db.ReadHeadImage(username); }
-            catch (Exception ex) { reason = "本地头像库不可读：" + ex.Message; }
+            catch (Exception ex) { reason = "本地头像库不可读（" + ex.GetType().Name + "）"; }
 
             bytes = NormalizeImage(bytes);
             if (MessageRules.ImageExtension(bytes) is { } ext)
@@ -98,17 +98,17 @@ public sealed class AvatarService
                     }
                     reason += "，URL 返回的不是可用图片";
                 }
-                catch (Exception ex) { reason += "，头像 URL 请求失败：" + ex.Message; }
+                catch (Exception ex) { reason += "，头像 URL 请求失败（" + ex.GetType().Name + "）"; }
                 _retryAfter[key] = DateTime.UtcNow + RetryDelay;
-                _log($"头像刷新失败 {username}：{reason}" + (cached != null ? "，暂用旧缓存" : ""));
+                _log("头像刷新失败" + (cached != null ? "，暂用旧缓存" : ""));
                 localCached ??= cached;
             }
             if (localCached != null) return localCached;
-            _log($"⚠️ 无头像 {username}（{reason}）");
+            _log("⚠️ 未找到可用头像");
         }
         catch (Exception ex)
         {
-            _log($"⚠️ 头像获取失败 {username}：{ex.Message}");
+            _log($"⚠️ 头像获取失败（{ex.GetType().Name}）");
         }
         return null;
     }

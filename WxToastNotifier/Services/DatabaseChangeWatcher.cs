@@ -52,7 +52,7 @@ internal sealed class DatabaseChangeWatcher : IDisposable
             catch (Exception ex)
             {
                 Interlocked.Exchange(ref _needsRepair, 1);
-                _log($"文件监听不可用，将定期重试：{directory}，{ex.Message}");
+                _log($"文件监听不可用，将定期重试（{ex.GetType().Name}）");
             }
         }
     }

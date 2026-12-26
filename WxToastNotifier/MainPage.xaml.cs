@@ -2,6 +2,8 @@ using System.Text;
 using Microsoft.UI.Xaml;
 using Microsoft.UI.Xaml.Controls;
 using Windows.ApplicationModel;
+using Windows.Storage.Pickers;
+using WinRT.Interop;
 using WxToastNotifier.Data;
 using WxToastNotifier.Models;
 using WxToastNotifier.Security;
@@ -26,6 +28,7 @@ public sealed partial class MainPage : Page
     private DateTime _nextAttempt = DateTime.MinValue;
     private DateTime _nextAccountCheck = DateTime.MinValue;
     private bool _supervising;
+    private bool _accountPickerOpen;
 
     public MainPage()
     {
@@ -35,7 +38,7 @@ public sealed partial class MainPage : Page
         {
             if (!_config.StackedBannersEnabled) return;
             try { (_bannerWindow ??= new StackedBannerWindow()).Add(message, path); }
-            catch (Exception ex) { Log("堆叠横幅显示失败：" + ex.Message); }
+            catch (Exception ex) { Log("堆叠横幅显示失败（" + ex.GetType().Name + "）"); }
         });
         // 不用 Loaded：开机自启时窗口不显示，Loaded 不会触发
         Initialize();
@@ -44,9 +47,10 @@ public sealed partial class MainPage : Page
     private async void Initialize()
     {
         try { _config = AppConfig.Load(); }
-        catch (Exception ex) { Log("⚠️ 配置文件损坏，使用默认值：" + ex.Message); }
+        catch (Exception ex) { Log("⚠️ 配置文件损坏，使用默认值（" + ex.GetType().Name + "）"); }
 
-        // 旧版本会把自动检测结果写进配置，导致换账号后读错库；默认位置下的路径视为自动
+        // 旧版本会把自动检测结果写进配置，导致换账号后读错库；默认位置下的路径视为自动。
+        // 明确选择的目录由 SelectedDbStorage 单独保存，不会被清空。
         if (_config.DbStorage.StartsWith(Path.Combine(
                 Environment.GetFolderPath(Environment.SpecialFolder.MyDocuments), "xwechat_files"),
                 StringComparison.OrdinalIgnoreCase))
@@ -83,7 +87,7 @@ public sealed partial class MainPage : Page
         if (_supervising) return;
         _supervising = true;
         try { await SuperviseCoreAsync(); }
-        catch (Exception ex) { Log("后台巡检失败：" + ex.Message); }
+        catch (Exception ex) { Log("后台巡检失败（" + ex.GetType().Name + "）"); }
         finally { _supervising = false; }
     }
 
@@ -98,9 +102,12 @@ public sealed partial class MainPage : Page
             _nextAccountCheck = DateTime.Now.AddSeconds(60);
             var (dir, rekey) = await Task.Run(() => (ResolveDbStorage(), m.Database.HasUnkeyedMessageDb()));
             var switched = dir.Length > 0 && dir != _activeDbStorage;
-            if (!switched && !rekey) return;
+            var selectedLost = !string.IsNullOrWhiteSpace(_config.SelectedDbStorage) &&
+                               !Directory.Exists(_config.SelectedDbStorage);
+            if (!selectedLost && !switched && !rekey) return;
             if (!m.IsRunning || _userStopped || _monitor != m) return;
-            Log(switched ? "检测到账号切换，重新连接…" : "检测到新的消息库，重新提取密钥…");
+            Log(selectedLost ? "已选账号的数据目录不可用，请重新选择账号。" :
+                switched ? "检测到账号切换，重新连接…" : "检测到新的消息库，重新提取密钥…");
             m.Stop();
         }
         else if (DateTime.Now < _nextAttempt || !_config.AutoStart || _userStopped || !WeChatProcessService.IsRunning())
@@ -111,8 +118,15 @@ public sealed partial class MainPage : Page
         await StartMonitorAsync();
     }
 
-    private string ResolveDbStorage() =>
-        string.IsNullOrWhiteSpace(_config.DbStorage) ? AppConfig.TryAutoDetectDbStorage() : _config.DbStorage;
+    private string ResolveDbStorage()
+    {
+        if (!string.IsNullOrWhiteSpace(_config.SelectedDbStorage))
+            return Directory.Exists(_config.SelectedDbStorage) ? _config.SelectedDbStorage : "";
+        if (!string.IsNullOrWhiteSpace(_config.DbStorage) && Directory.Exists(_config.DbStorage))
+            return _config.DbStorage;
+        var candidates = AppConfig.DiscoverDbStorageCandidates();
+        return candidates.Count == 1 ? candidates[0].Path : "";
+    }
 
     private async Task StartMonitorAsync()
     {
@@ -122,10 +136,10 @@ public sealed partial class MainPage : Page
         _nextAttempt = DateTime.Now.AddSeconds(30);
         try
         {
-            var dir = await Task.Run(ResolveDbStorage);
+            var dir = await ResolveDbStorageForStartAsync();
             if (string.IsNullOrWhiteSpace(dir))
             {
-                Log("❌ 未找到数据库目录，请在「高级设置」里填写 db_storage 路径");
+                Log("❌ 未找到可用数据库目录，请先登录微信后点击“重新检测”或选择文件夹");
                 return;
             }
 
@@ -153,7 +167,7 @@ public sealed partial class MainPage : Page
         }
         catch (Exception ex)
         {
-            Log("❌ 启动失败，稍后自动重试：" + ex.Message);
+            Log("❌ 启动失败，稍后自动重试（" + ex.GetType().Name + "）");
         }
         finally
         {
@@ -176,7 +190,7 @@ public sealed partial class MainPage : Page
             _config.BootConfigured = true;
             _config.Save();
         }
-        catch (Exception ex) { Log("开启开机自启失败：" + ex.Message); }
+        catch (Exception ex) { Log("开启开机自启失败（" + ex.GetType().Name + "）"); }
     }
 
     private void NotificationLayout_Changed(object sender, SelectionChangedEventArgs e)
@@ -244,7 +258,7 @@ public sealed partial class MainPage : Page
             BootSwitch.IsOn = false;
             _loadingUi = false;
         }
-        catch (Exception ex) { Log("设置开机自启失败：" + ex.Message); }
+        catch (Exception ex) { Log("设置开机自启失败（" + ex.GetType().Name + "）"); }
     }
 
     private void AutoStartSwitch_Toggled(object sender, RoutedEventArgs e)
@@ -305,7 +319,7 @@ public sealed partial class MainPage : Page
                 : "通知发送失败：" + _toast.LastError);
         }
         catch (OperationCanceledException) { Log("测试已取消。"); }
-        catch (Exception ex) { Log("测试通知失败：" + ex.Message); }
+        catch (Exception ex) { Log("测试通知失败（" + ex.GetType().Name + "）"); }
     }
 
     private async void RefreshAvatars_Click(object sender, RoutedEventArgs e)
@@ -320,7 +334,7 @@ public sealed partial class MainPage : Page
             Log($"头像刷新完成：成功 {found}/{total}。失败原因见前面的日志。");
         }
         catch (OperationCanceledException) { Log("头像刷新已取消。"); }
-        catch (Exception ex) { Log("头像刷新失败：" + ex.Message); }
+        catch (Exception ex) { Log("头像刷新失败（" + ex.GetType().Name + "）"); }
         finally { if (button != null) button.IsEnabled = true; }
     }
 
@@ -333,11 +347,11 @@ public sealed partial class MainPage : Page
 
             AccountText.Text = "当前账户：" + selfName;
             AccountText.Visibility = Visibility.Visible;
-            Log($"✓ 当前账户：{selfName}");
+            Log("✓ 当前账户已识别");
         }
         catch (Exception ex)
         {
-            Log("读取当前账户信息失败：" + ex.Message);
+            Log("读取当前账户信息失败（" + ex.GetType().Name + "）");
         }
     }
 
@@ -360,6 +374,84 @@ public sealed partial class MainPage : Page
             Log("❌ 未找到微信安装路径，请手动启动微信");
         }
         UpdateWeChatStatus();
+    }
+
+    private async Task<string> ResolveDbStorageForStartAsync()
+    {
+        var selected = ResolveDbStorage();
+        if (!string.IsNullOrWhiteSpace(selected)) return selected;
+
+        var candidates = await Task.Run(AppConfig.DiscoverDbStorageCandidates);
+        if (!string.IsNullOrWhiteSpace(_config.SelectedDbStorage))
+            return candidates.Count > 0 ? await ChooseAccountAsync(candidates) : "";
+        if (candidates.Count == 1) return candidates[0].Path;
+        if (candidates.Count > 1) return await ChooseAccountAsync(candidates);
+        return "";
+    }
+
+    private async Task<string> ChooseAccountAsync(IReadOnlyList<AppConfig.DbStorageCandidate> candidates)
+    {
+        if (_accountPickerOpen) return "";
+        _accountPickerOpen = true;
+        try
+        {
+            var box = new ComboBox { ItemsSource = candidates, DisplayMemberPath = nameof(AppConfig.DbStorageCandidate.DisplayName), MinWidth = 440 };
+            box.SelectedIndex = 0;
+            var dialog = new ContentDialog
+            {
+                Title = "选择要监听的微信账号",
+                Content = box,
+                PrimaryButtonText = "使用此账号",
+                CloseButtonText = "稍后选择",
+                XamlRoot = XamlRoot
+            };
+            if (await dialog.ShowAsync() != ContentDialogResult.Primary || box.SelectedItem is not AppConfig.DbStorageCandidate choice)
+                return "";
+            _config.SelectedDbStorage = choice.Path;
+            _config.Save();
+            Log("✓ 已选择监听账号");
+            return choice.Path;
+        }
+        finally { _accountPickerOpen = false; }
+    }
+
+    private async void RetryDetectButton_Click(object sender, RoutedEventArgs e)
+    {
+        await StartMonitorAsync();
+    }
+
+    private async void PickFolderButton_Click(object sender, RoutedEventArgs e)
+    {
+        try
+        {
+            var picker = new FolderPicker();
+            picker.FileTypeFilter.Add("*");
+            var appWindow = (Application.Current as App)?.MainWindow;
+            if (appWindow == null) return;
+            InitializeWithWindow.Initialize(picker, WindowNative.GetWindowHandle(appWindow));
+            var folder = await picker.PickSingleFolderAsync();
+            if (folder == null) return;
+            var path = folder.Path;
+            var valid = await Task.Run(() => AppConfig.IsValidDbStorage(path));
+            if (!valid)
+            {
+                Log("❌ 所选文件夹不是可用的微信数据库目录");
+                return;
+            }
+            _config.SelectedDbStorage = path;
+            _config.Save();
+            Log("✓ 已选择微信数据目录");
+            await StartMonitorAsync();
+        }
+        catch (Exception ex) { Log("选择微信数据目录失败（" + ex.GetType().Name + "）"); }
+    }
+
+    private async void SwitchAccountButton_Click(object sender, RoutedEventArgs e)
+    {
+        _config.SelectedDbStorage = "";
+        _config.Save();
+        _monitor?.Stop();
+        await StartMonitorAsync();
     }
 
     private async void SaveButton_Click(object sender, RoutedEventArgs e)
@@ -391,6 +483,7 @@ public sealed partial class MainPage : Page
     private AppConfig BuildConfigFromUi() => new()
     {
         DbStorage = DbStorageBox.Text.Trim(),
+        SelectedDbStorage = _config.SelectedDbStorage,
         Passphrase = string.IsNullOrWhiteSpace(PassphraseBox.Password) ? null : PassphraseBox.Password.Trim(),
         KeysFile = string.IsNullOrWhiteSpace(KeysFileBox.Text) ? null : KeysFileBox.Text.Trim(),
         AutoStart = AutoStartSwitch.IsOn,

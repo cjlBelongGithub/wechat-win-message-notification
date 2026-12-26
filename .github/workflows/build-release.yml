@@ -1,0 +1,65 @@
+name: Build and release MSIX
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build-and-release:
+    runs-on: windows-latest
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Setup .NET
+        uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: 11.0.x
+
+      - name: Build and sign release
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $subject = 'CN=WxToastNotifier'
+          $cert = New-SelfSignedCertificate -Type Custom -Subject $subject `
+            -KeyUsage DigitalSignature `
+            -CertStoreLocation Cert:\CurrentUser\My `
+            -TextExtension @('2.5.29.37={text}1.3.6.1.5.5.7.3.3', '2.5.29.19={text}')
+
+          $signTool = Get-ChildItem 'C:\Program Files (x86)\Windows Kits\10\bin' -Recurse -Filter signtool.exe `
+            -ErrorAction SilentlyContinue |
+            Where-Object { $_.FullName -match '\\x64\\signtool\.exe$' } |
+            Sort-Object FullName -Descending |
+            Select-Object -First 1
+          if (-not $signTool) { throw '找不到 signtool.exe。' }
+
+          & .\scripts\Build-Release.ps1 `
+            -CertificateThumbprint $cert.Thumbprint `
+            -SignToolPath $signTool.FullName
+
+      - name: Package release asset
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $manifest = [xml](Get-Content -Raw -Encoding UTF8 '.\WxToastNotifier\Package.appxmanifest')
+          $version = $manifest.Package.Identity.Version
+          $source = Join-Path $PWD "artifacts\$version"
+          $asset = Join-Path $PWD "WxToastNotifier_${version}_release.zip"
+          if (Test-Path $asset) { Remove-Item $asset -Force }
+          Compress-Archive -Path (Join-Path $source '*') -DestinationPath $asset
+          "ASSET=$asset" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+          "VERSION=$version" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+
+      - name: Publish GitHub release
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $tag = "v$env:VERSION"
+          $title = "微信通知助手 $env:VERSION"
+          gh release create $tag $env:ASSET `
+            --title $title `
+            --notes-file RELEASE_NOTES.md

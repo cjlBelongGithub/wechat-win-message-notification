@@ -103,12 +103,25 @@ public static class MessageRules
     }
 
     /// <summary>群聊：发言人 / 群名 / 内容三行 + 方形群头像；单聊：名字 / 内容 + 圆形头像。</summary>
-    public static string BuildToastXml(NewMessage msg, string? imageSrc)
+    public static string BuildToastXml(NewMessage msg, string? imageSrc, NotificationLayout layout = NotificationLayout.GroupFirst)
     {
         var title = string.IsNullOrWhiteSpace(msg.DisplayName) ? "微信消息" : msg.DisplayName;
+        var group = msg.GroupName;
+        var hasGroup = !string.IsNullOrWhiteSpace(group);
+        var content = msg.Content;
+        if (hasGroup && layout == NotificationLayout.GroupFirst)
+        {
+            content = title + "：" + content;
+            title = group!;
+        }
+        else if (hasGroup && layout == NotificationLayout.SenderAndGroup)
+        {
+            title += " · " + group;
+        }
         var xml = $"<toast activationType=\"protocol\" launch=\"{OpenWeChatUri}\"><visual><binding template=\"ToastGeneric\">" + Text(title);
-        if (msg.GroupName != null) xml += Text("群聊 · " + msg.GroupName);
-        xml += Text(msg.Content);
+        if (hasGroup && layout == NotificationLayout.Original)
+            xml += Text("群聊 · " + group);
+        xml += Text(content);
         if (!string.IsNullOrEmpty(imageSrc))
         {
             xml += $"<image placement=\"appLogoOverride\" hint-crop=\"circle\" src=\"{Escape(imageSrc)}\"/>";

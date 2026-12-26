@@ -38,6 +38,14 @@
             <TextBlock Text="静默汇总本次收到的消息，显示最近五个会话。计数可手动清空。"
                        Opacity="0.7" TextWrapping="Wrap" />
 
+            <ComboBox x:Name="NotificationLayoutBox" Header="通知布局" MinWidth="260"
+                      SelectionChanged="NotificationLayout_Changed">
+                <ComboBoxItem Content="群名优先（默认）" />
+                <ComboBoxItem Content="发送人＋群名" />
+                <ComboBoxItem Content="原始布局" />
+            </ComboBox>
+            <TextBlock Text="用于后续系统通知，已有通知保持原样。单聊始终显示发送人和正文。"
+                       Opacity="0.7" TextWrapping="Wrap" />
             <ComboBox x:Name="DirectModeBox" Header="单聊提醒" MinWidth="220"
                       SelectionChanged="NotifyMode_Changed">
                 <ComboBoxItem Content="跟随微信免打扰" />

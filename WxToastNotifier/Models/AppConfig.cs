@@ -7,8 +7,11 @@ namespace WxToastNotifier.Models;
 public enum NotifyMode { FollowWeChat, All, None }
 
 /// <summary>应用配置，保存在可执行文件旁的 config.json。</summary>
+public enum NotificationLayout { GroupFirst, SenderAndGroup, Original }
+
 public sealed class AppConfig
 {
+    public NotificationLayout NotificationLayout { get; set; } = NotificationLayout.GroupFirst;
     public bool OverviewEnabled { get; set; } = false;
     public bool StackedBannersEnabled { get; set; } = false;
     /// <summary>微信 db_storage 目录；留空 = 自动检测当前登录账号（推荐）。</summary>

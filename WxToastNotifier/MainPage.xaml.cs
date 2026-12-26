@@ -58,6 +58,10 @@ public sealed partial class MainPage : Page
         DirectModeBox.SelectedIndex = (int)_config.DirectMode;
         GroupModeBox.SelectedIndex = (int)_config.GroupMode;
         AutoStartSwitch.IsOn = _config.AutoStart;
+        if (!Enum.IsDefined(_config.NotificationLayout))
+            _config.NotificationLayout = NotificationLayout.GroupFirst;
+        NotificationLayoutBox.SelectedIndex = (int)_config.NotificationLayout;
+        _toast.Layout = _config.NotificationLayout;
         OverviewSwitch.IsOn = _config.OverviewEnabled;
         _toast.OverviewEnabled = _config.OverviewEnabled;
         StackedBannersSwitch.IsOn = _config.StackedBannersEnabled;
@@ -173,6 +177,14 @@ public sealed partial class MainPage : Page
             _config.Save();
         }
         catch (Exception ex) { Log("开启开机自启失败：" + ex.Message); }
+    }
+
+    private void NotificationLayout_Changed(object sender, SelectionChangedEventArgs e)
+    {
+        if (_loadingUi || NotificationLayoutBox.SelectedIndex < 0) return;
+        _config.NotificationLayout = (NotificationLayout)NotificationLayoutBox.SelectedIndex;
+        _toast.Layout = _config.NotificationLayout;
+        _config.Save();
     }
 
     private void NotifyMode_Changed(object sender, SelectionChangedEventArgs e)
@@ -382,6 +394,7 @@ public sealed partial class MainPage : Page
         Passphrase = string.IsNullOrWhiteSpace(PassphraseBox.Password) ? null : PassphraseBox.Password.Trim(),
         KeysFile = string.IsNullOrWhiteSpace(KeysFileBox.Text) ? null : KeysFileBox.Text.Trim(),
         AutoStart = AutoStartSwitch.IsOn,
+        NotificationLayout = (NotificationLayout)NotificationLayoutBox.SelectedIndex,
         OverviewEnabled = OverviewSwitch.IsOn,
         StackedBannersEnabled = StackedBannersSwitch.IsOn,
         DirectMode = (NotifyMode)DirectModeBox.SelectedIndex,

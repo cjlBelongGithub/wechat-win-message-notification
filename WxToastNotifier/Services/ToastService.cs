@@ -14,6 +14,7 @@ public sealed class ToastService
     public volatile bool StackedBannersEnabled;
     public Action<NewMessage, string?>? ShowStackedBanner { get; set; }
     public string? LastError { get; private set; }
+    public volatile NotificationLayout Layout = NotificationLayout.GroupFirst;
     public volatile bool OverviewEnabled = false;
     private readonly object _overviewLock = new();
     private readonly MessageOverview _overview = new();
@@ -87,7 +88,7 @@ public sealed class ToastService
             var src = stagedUri ?? (string.IsNullOrEmpty(avatarPath) ? null :
                 avatarPath.StartsWith("ms-appx:///", StringComparison.OrdinalIgnoreCase) ? avatarPath : ToImageSrc(avatarPath));
             var xml = new Windows.Data.Xml.Dom.XmlDocument();
-            xml.LoadXml(MessageRules.BuildToastXml(msg, src));
+            xml.LoadXml(MessageRules.BuildToastXml(msg, src, Layout));
             var notifier = ToastNotificationManager.CreateToastNotifier();
             var toast = new ToastNotification(xml)
             {

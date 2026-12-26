@@ -51,7 +51,7 @@ var session = new SessionRecord("room@chatroom", 100, 1, 1, "wxid_a: 你好", "w
 var message = MessageRules.Compose(session, contacts);
 Check(message.DisplayName == "同事" && message.GroupName == "项目群" && message.Content == "你好", "群消息发件人和群名");
 Check(MessageRules.Compose(session with { LastSender = null }, contacts).DisplayName == "同事", "从摘要识别群发件人");
-var xml = XDocument.Parse(MessageRules.BuildToastXml(message with { Content = "<消息>&" }, "ms-appdata:///local/avatar.png"));
+var xml = XDocument.Parse(MessageRules.BuildToastXml(message with { Content = "<消息>&" }, "ms-appdata:///local/avatar.png", NotificationLayout.Original));
 Check(xml.Descendants("text").First().Value == "同事" && xml.ToString().Contains("项目群"), "通知标题和群名");
 Check(xml.Root?.Attribute("activationType")?.Value == "protocol" &&
       xml.Root.Attribute("launch")?.Value == MessageRules.OpenWeChatUri, "通知点击打开微信");
@@ -89,3 +89,27 @@ finally
     Directory.Delete(contactDir);
     Directory.Delete(watchRoot);
 }
+
+var layoutMessage = new NewMessage("room@chatroom", "Alice", "<hello>&", 0, "Team");
+foreach (var layout in Enum.GetValues<NotificationLayout>())
+{
+    var doc = XDocument.Parse(MessageRules.BuildToastXml(layoutMessage, null, layout));
+    var lines = doc.Descendants("text").Select(t => t.Value).ToArray();
+    var expected = layout switch {
+        NotificationLayout.GroupFirst => new[] { "Team", "Alice：<hello>&" },
+        NotificationLayout.SenderAndGroup => new[] { "Alice · Team", "<hello>&" },
+        _ => new[] { "Alice", "群聊 · Team", "<hello>&" }
+    };
+    Check(lines.SequenceEqual(expected), "Group layout " + layout);
+    var direct = XDocument.Parse(MessageRules.BuildToastXml(layoutMessage with { GroupName = null }, null, layout));
+    Check(direct.Descendants("text").Select(t => t.Value).SequenceEqual(new[] { "Alice", "<hello>&" }),
+        "Direct layout " + layout);
+}
+var defaults = System.Text.Json.JsonSerializer.Deserialize<AppConfig>("{}");
+Check(defaults?.NotificationLayout == NotificationLayout.GroupFirst, "Old config uses group-first default");
+var configPath = Path.Combine(watchRoot + "-layout.json");
+try {
+    var config = new AppConfig { NotificationLayout = NotificationLayout.SenderAndGroup };
+    config.Save(configPath);
+    Check(AppConfig.Load(configPath).NotificationLayout == NotificationLayout.SenderAndGroup, "Layout persisted");
+} finally { if (File.Exists(configPath)) File.Delete(configPath); }

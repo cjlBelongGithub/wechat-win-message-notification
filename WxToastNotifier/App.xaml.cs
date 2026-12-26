@@ -1,4 +1,5 @@
 using Windows.ApplicationModel.Activation;
+using System.Runtime.InteropServices;
 using Microsoft.UI.Xaml;
 using Microsoft.Windows.AppLifecycle;
 using WxToastNotifier.Services;
@@ -35,6 +36,8 @@ public partial class App : Application
         var keyInstance = AppInstance.FindOrRegisterForKey("Main");
         if (!keyInstance.IsCurrent)
         {
+            // 通知启动的新进程拥有前台激活权，重定向前交给已有实例。
+            AllowSetForegroundWindow((uint)keyInstance.ProcessId);
             await keyInstance.RedirectActivationToAsync(activation);
             Environment.Exit(0);
             return;
@@ -77,4 +80,8 @@ public partial class App : Application
         }
         catch { }
     }
+
+    [DllImport("user32.dll")]
+    [return: MarshalAs(UnmanagedType.Bool)]
+    private static extern bool AllowSetForegroundWindow(uint processId);
 }

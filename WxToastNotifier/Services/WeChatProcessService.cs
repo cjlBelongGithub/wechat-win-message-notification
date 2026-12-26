@@ -57,22 +57,25 @@ public static class WeChatProcessService
         catch { return false; }
     }
 
-    /// <summary>优先恢复已有微信窗口，托盘隐藏时尝试重新唤起微信。</summary>
+    /// <summary>通过微信注册的协议唤起已有实例；协议不可用时回退到窗口或启动程序。</summary>
     public static bool ActivateOrLaunch()
     {
         var processes = Process.GetProcessesByName(ProcessName);
         try
         {
+            // 微信缩到托盘后，直接 ShowWindow 会绕过微信内部的显示状态，
+            // 出现窗口可见却无法单击的情况。协议会让微信自行恢复窗口。
+            if (processes.Length > 0 && OpenWeixinProtocol()) return true;
+
             foreach (var process in processes)
             {
                 try
                 {
                     var window = process.MainWindowHandle;
-                    if (window != IntPtr.Zero)
-                    {
-                        ShowWindowAsync(window, 9); // SW_RESTORE
-                        if (SetForegroundWindow(window)) return true;
-                    }
+                    if (window == IntPtr.Zero) continue;
+                    ShowWindowAsync(window, SW_RESTORE);
+                    SetForegroundWindow(window);
+                    return true;
                 }
                 catch (Exception) { }
             }
@@ -80,6 +83,22 @@ public static class WeChatProcessService
         }
         finally { foreach (var process in processes) process.Dispose(); }
     }
+
+    private static bool OpenWeixinProtocol()
+    {
+        try
+        {
+            using var process = Process.Start(new ProcessStartInfo
+            {
+                FileName = "weixin://",
+                UseShellExecute = true
+            });
+            return process != null;
+        }
+        catch { return false; }
+    }
+
+    private const int SW_RESTORE = 9;
 
     [DllImport("user32.dll")]
     [return: MarshalAs(UnmanagedType.Bool)]
